@@ -224,7 +224,12 @@ pub fn run(commands: Receiver<Command_>, shared: Shared) {
                 }
                 set(&shared, State::Available(release));
             }
-            Ok(None) => set(&shared, State::UpToDate),
+            Ok(None) => {
+                if manual {
+                    log!("No update available (running {CURRENT})");
+                }
+                set(&shared, State::UpToDate);
+            }
             Err(error) => {
                 log!("Update check failed: {error}");
                 // A background failure (offline, say) should not replace a known offer.
