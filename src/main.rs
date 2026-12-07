@@ -9,7 +9,9 @@ mod config;
 mod core;
 mod ddc;
 mod log;
+mod update;
 mod usb;
+mod verify;
 mod win;
 mod worker;
 
@@ -32,6 +34,10 @@ const AMBER: [u8; 3] = [0xF5, 0x9E, 0x0B];
 const GREY: [u8; 3] = [0x9C, 0xA3, 0xAF];
 
 fn main() {
+    if std::env::args().nth(1).as_deref() == Some("--update") {
+        log::init();
+        std::process::exit(update::run_from_command_line());
+    }
     if !win::single_instance() {
         return;
     }
@@ -47,9 +53,18 @@ fn main() {
         thread::spawn(move || worker::run(receiver, shared))
     };
 
-    if let Err(error) = run_tray(&shared, &commands) {
+    let updates = Arc::new(Mutex::new(update::State::Idle));
+    let (update_commands, update_receiver) = mpsc::channel();
+    {
+        // Not joined on exit: it may be in the middle of a download.
+        let updates = Arc::clone(&updates);
+        thread::spawn(move || update::run(update_receiver, updates));
+    }
+
+    if let Err(error) = run_tray(&shared, &commands, &updates, &update_commands) {
         log!("Tray failed: {error}");
     }
+    let _ = update_commands.send(update::Command_::Quit);
     let _ = commands.send(Command::Quit);
     let _ = worker.join();
     log!("x-switch stopped");
@@ -58,6 +73,8 @@ fn main() {
 fn run_tray(
     shared: &worker::Shared,
     commands: &mpsc::Sender<Command>,
+    updates: &update::Shared,
+    update_commands: &mpsc::Sender<update::Command_>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let status = MenuItem::new("Starting…", false, None);
     let to_pc = MenuItem::new("Switch to this PC", true, None);
@@ -66,6 +83,7 @@ fn run_tray(
     let open_config = MenuItem::new("Open config", true, None);
     let open_log = MenuItem::new("Open log", true, None);
     let detect = MenuItem::new("Show detected devices", true, None);
+    let update_item = MenuItem::new(update_text(&update::State::Idle), true, None);
     let quit = MenuItem::new("Quit", true, None);
     let menu = Menu::new();
     menu.append_items(&[
@@ -78,6 +96,7 @@ fn run_tray(
         &open_config,
         &open_log,
         &detect,
+        &update_item,
         &PredefinedMenuItem::separator(),
         &quit,
     ])?;
@@ -88,6 +107,7 @@ fn run_tray(
         .build()?;
 
     let mut shown: Option<Status> = None;
+    let mut shown_update = update::State::Idle;
     // SAFETY: a thread timer with no window or callback; it only wakes the loop below.
     unsafe { SetTimer(ptr::null_mut(), 0, REFRESH_MS, None) };
     loop {
@@ -123,10 +143,32 @@ fn run_tray(
                     Ok(path) => win::open(&path),
                     Err(error) => log!("Could not list devices: {error}"),
                 }
+            } else if id == update_item.id() {
+                let available = matches!(shown_update, update::State::Available(_));
+                let _ = update_commands.send(if available {
+                    update::Command_::Install
+                } else {
+                    update::Command_::Check
+                });
             } else if id == quit.id() {
                 // SAFETY: called on the thread that owns the message loop.
                 unsafe { PostQuitMessage(0) };
             }
+        }
+
+        let update_now = updates.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if update_now != shown_update {
+            if update_now == update::State::Handover {
+                // The installer is waiting to replace this process.
+                // SAFETY: called on the thread that owns the message loop.
+                unsafe { PostQuitMessage(0) };
+            }
+            update_item.set_text(update_text(&update_now));
+            update_item.set_enabled(!matches!(
+                update_now,
+                update::State::Checking | update::State::Installing(_) | update::State::Handover
+            ));
+            shown_update = update_now;
         }
 
         let current = shared.lock().unwrap_or_else(|e| e.into_inner()).clone();
@@ -147,6 +189,19 @@ fn run_tray(
             let _ = tray.set_icon(Some(icon(color)));
             shown = Some(current);
         }
+    }
+}
+
+fn update_text(state: &update::State) -> String {
+    use update::State::*;
+    match state {
+        Idle => format!("Check for updates (version {})", update::CURRENT),
+        Checking => "Checking for updates…".into(),
+        UpToDate => format!("Up to date (version {}); check again", update::CURRENT),
+        Available(release) => format!("Install update {} and restart", release.version),
+        Installing(version) => format!("Installing update {version}…"),
+        Handover => "Restarting to finish the update…".into(),
+        Failed(_) => "Update failed (see log); try again".into(),
     }
 }
 

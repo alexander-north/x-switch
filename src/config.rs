@@ -10,6 +10,10 @@ pub const TEMPLATE: &str = r#"# x-switch configuration. Saved changes are picked
 # Label for the other computer in the tray menu.
 other_name = "Other computer"
 
+# Look for a newer x-switch on GitHub about a minute after starting and every 12 hours.
+# Updates are only installed when you choose "Install update" in the tray menu.
+check_for_updates = true
+
 # Device instance IDs of the USB switch as this PC sees it. While any of them is connected
 # the switch is on this PC. Use single quotes so backslashes are kept as they are.
 usb_devices = []
@@ -34,6 +38,9 @@ pub struct Config {
     pub usb_devices: Vec<String>,
     #[serde(default)]
     pub monitors: Vec<Monitor>,
+    /// Whether to look for a newer release in the background.
+    #[serde(default = "default_true")]
+    pub check_for_updates: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
@@ -45,11 +52,20 @@ pub struct Monitor {
     pub other_input: u8,
 }
 
+fn default_true() -> bool {
+    true
+}
+
 fn default_other_name() -> String {
     "Other computer".into()
 }
 
 impl Config {
+    /// Read the settings without requiring the monitor setup to be complete.
+    pub fn parse_lenient(text: &str) -> Option<Self> {
+        toml::from_str(text).ok()
+    }
+
     pub fn parse(text: &str) -> Result<Self, String> {
         let config: Config = toml::from_str(text).map_err(|e| e.to_string())?;
         if config.other_name.trim().is_empty() {
@@ -160,5 +176,14 @@ other_input = 0x11
 
         let unknown_key = format!("{VALID}\nother_inptu = 3\n");
         assert!(Config::parse(&unknown_key).is_err());
+    }
+
+    #[test]
+    fn update_checks_default_on_and_are_readable_from_an_unfinished_config() {
+        assert!(Config::parse(VALID).unwrap().check_for_updates);
+        assert!(Config::parse_lenient(TEMPLATE).unwrap().check_for_updates);
+        let off = TEMPLATE.replace("check_for_updates = true", "check_for_updates = false");
+        assert!(!Config::parse_lenient(&off).unwrap().check_for_updates);
+        assert!(Config::parse_lenient("not toml =").is_none());
     }
 }

@@ -8,15 +8,29 @@ x-switch is a small Windows system-tray app that moves your monitors to the righ
 - When that changes, it sets each monitor's input with DDC/CI VCP code `0x60` (input select).
 - It reads the input back to verify each switch and retries a few times if the monitor did not change.
 
-## Install and build
+## Install
+
+Download `x-switch_<version>_x64-setup.exe` from the [latest release](https://github.com/alexander-north/x-switch/releases/latest) and run it. It installs for the current user without administrator rights. Windows SmartScreen may warn because the installer is not Authenticode-signed. The installer offers "Start at login"; you can change it later from the tray menu. x-switch then lives in the notification area.
+
+## Updates
+
+x-switch checks GitHub Releases for a newer version about a minute after it starts and every 12 hours. "Check for updates" in the tray menu checks immediately. A new version is downloaded and verified against a signature, then installed only when you choose "Install update" in the tray menu; x-switch then restarts as the new version. `x-switch.exe --update` checks and installs from the command line. Set `check_for_updates = false` in the config to turn off the automatic checks.
+
+## Build from source
 
 Requires Windows and the Rust toolchain pinned in `rust-toolchain.toml`.
 
 ```
-cargo build --release
+cargo build --release --locked
 ```
 
-The app is `target\release\x-switch.exe`. Run it; it lives in the notification area. Enable "Start at login" from the tray menu to start it automatically.
+The app is `target\release\x-switch.exe`. To build the installer too, install [NSIS](https://nsis.sourceforge.io/) and run this from the repository root, with the version from `Cargo.toml`:
+
+```
+makensis /INPUTCHARSET UTF8 /DVERSION=0.1.0 installer\x-switch.nsi
+```
+
+It writes `target\release\x-switch_<version>_x64-setup.exe`.
 
 Checks:
 
@@ -24,6 +38,7 @@ Checks:
 cargo fmt --check
 cargo clippy --all-targets --locked -- -D warnings
 cargo test --locked
+python -m unittest discover -s tests/release -v
 ```
 
 ## Configure
@@ -64,6 +79,7 @@ The tray icon is blue while the monitors are on this PC, purple while they are o
 - Open config
 - Open log
 - Show detected devices
+- Check for updates
 - Quit
 
 ## Limits
@@ -73,6 +89,10 @@ The tray icon is blue while the monitors are on this PC, purple while they are o
 - The monitors must have DDC/CI enabled in their on-screen menu.
 - Only one instance runs at a time.
 - If the switch is not on this PC when x-switch starts, the monitors are left alone until it has been seen here once.
+
+## Releasing
+
+Pushing to main publishes a release; see [docs/RELEASING.md](docs/RELEASING.md).
 
 ## License
 
