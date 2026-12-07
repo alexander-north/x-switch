@@ -40,3 +40,9 @@ The repository must be public so the app can download the feed and installers an
 ## How the client updates
 
 The app checks `https://github.com/alexander-north/x-switch/releases/latest/download/latest.json` about a minute after start and every 12 hours, unless `check_for_updates = false` is set in the config. "Check for updates" in the tray menu checks immediately. A newer version is downloaded, its signature is verified for that version, and it is installed only when the user chooses "Install update" in the tray menu. The installer runs silently, replaces the running app, and starts the new version. `x-switch.exe --update` checks and installs from the command line.
+
+## Main-branch protection
+
+The ruleset in [main.ruleset.json](../.github/rulesets/main.ruleset.json) is active on GitHub. It targets `main`, blocks deletion and force-pushes, and requires a pull request with resolved review conversations and an up-to-date branch with passing `prepare` and `windows` checks. `sign` and `release` are not required because they only run after a push to main. There are no bypass actors and no required approvals, so a solo maintainer can merge their own pull requests.
+
+The committed file is a record: changing it does not change the live ruleset. Edit the ruleset under **Settings → Rules → Rulesets** (or through the API) and keep the file and the required check names in step with the workflow's job names. Do not use `[skip ci]`; it leaves the required checks pending. Release tags are not covered, so CI can keep creating them.
