@@ -1,0 +1,13 @@
+# Build output
+/target/
+
+# Scratch work and local artifacts
+/.tmp/
+.DS_Store
+Thumbs.db
+
+# Local secrets; commit only sanitized examples
+.env
+.env.*
+!.env.example
+!.env.*.example

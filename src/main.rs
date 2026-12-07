@@ -1,0 +1,172 @@
+//! x-switch: a tray app that moves monitors between two computers when a USB switch is pressed.
+
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+#[cfg(not(windows))]
+compile_error!("x-switch only supports Windows");
+
+mod config;
+mod core;
+mod ddc;
+mod log;
+mod usb;
+mod win;
+mod worker;
+
+use crate::core::Side;
+use crate::worker::{Command, Status};
+use std::sync::{mpsc, Arc, Mutex};
+use std::{mem, panic, ptr, thread};
+use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem};
+use tray_icon::{Icon, TrayIconBuilder};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    DispatchMessageW, GetMessageW, PostQuitMessage, SetTimer, TranslateMessage, MSG,
+};
+
+/// How often the tray is brought in line with the worker's status, in milliseconds.
+const REFRESH_MS: u32 = 500;
+
+const BLUE: [u8; 3] = [0x3B, 0x82, 0xF6];
+const PURPLE: [u8; 3] = [0xA8, 0x55, 0xF7];
+const AMBER: [u8; 3] = [0xF5, 0x9E, 0x0B];
+const GREY: [u8; 3] = [0x9C, 0xA3, 0xAF];
+
+fn main() {
+    if !win::single_instance() {
+        return;
+    }
+    log::init();
+    panic::set_hook(Box::new(|info| log!("Panic: {info}")));
+    log!("x-switch {} started", env!("CARGO_PKG_VERSION"));
+    worker::ensure_config();
+
+    let shared = Arc::new(Mutex::new(Status::new()));
+    let (commands, receiver) = mpsc::channel();
+    let worker = {
+        let shared = Arc::clone(&shared);
+        thread::spawn(move || worker::run(receiver, shared))
+    };
+
+    if let Err(error) = run_tray(&shared, &commands) {
+        log!("Tray failed: {error}");
+    }
+    let _ = commands.send(Command::Quit);
+    let _ = worker.join();
+    log!("x-switch stopped");
+}
+
+fn run_tray(
+    shared: &worker::Shared,
+    commands: &mpsc::Sender<Command>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let status = MenuItem::new("Starting…", false, None);
+    let to_pc = MenuItem::new("Switch to this PC", true, None);
+    let to_other = MenuItem::new("Switch to the other computer", true, None);
+    let autostart = CheckMenuItem::new("Start at login", true, win::autostart_enabled(), None);
+    let open_config = MenuItem::new("Open config", true, None);
+    let open_log = MenuItem::new("Open log", true, None);
+    let detect = MenuItem::new("Show detected devices", true, None);
+    let quit = MenuItem::new("Quit", true, None);
+    let menu = Menu::new();
+    menu.append_items(&[
+        &status,
+        &PredefinedMenuItem::separator(),
+        &to_pc,
+        &to_other,
+        &PredefinedMenuItem::separator(),
+        &autostart,
+        &open_config,
+        &open_log,
+        &detect,
+        &PredefinedMenuItem::separator(),
+        &quit,
+    ])?;
+    let tray = TrayIconBuilder::new()
+        .with_menu(Box::new(menu))
+        .with_tooltip("x-switch")
+        .with_icon(icon(GREY))
+        .build()?;
+
+    let mut shown: Option<Status> = None;
+    // SAFETY: a thread timer with no window or callback; it only wakes the loop below.
+    unsafe { SetTimer(ptr::null_mut(), 0, REFRESH_MS, None) };
+    loop {
+        // SAFETY: `message` is a valid out pointer; the struct is plain data.
+        let mut message: MSG = unsafe { mem::zeroed() };
+        if unsafe { GetMessageW(&mut message, ptr::null_mut(), 0, 0) } <= 0 {
+            return Ok(());
+        }
+        // SAFETY: `message` was filled in by GetMessageW.
+        unsafe {
+            TranslateMessage(&message);
+            DispatchMessageW(&message);
+        }
+
+        while let Ok(event) = MenuEvent::receiver().try_recv() {
+            let id = event.id();
+            if id == to_pc.id() {
+                let _ = commands.send(Command::Switch(Side::Pc));
+            } else if id == to_other.id() {
+                let _ = commands.send(Command::Switch(Side::Other));
+            } else if id == autostart.id() {
+                if let Err(error) = win::set_autostart(autostart.is_checked()) {
+                    log!("Could not change start at login: {error}");
+                }
+                autostart.set_checked(win::autostart_enabled());
+            } else if id == open_config.id() {
+                worker::ensure_config();
+                win::open(&worker::config_path());
+            } else if id == open_log.id() {
+                win::open(&log::path());
+            } else if id == detect.id() {
+                match worker::write_detected_report() {
+                    Ok(path) => win::open(&path),
+                    Err(error) => log!("Could not list devices: {error}"),
+                }
+            } else if id == quit.id() {
+                // SAFETY: called on the thread that owns the message loop.
+                unsafe { PostQuitMessage(0) };
+            }
+        }
+
+        let current = shared.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if shown.as_ref() != Some(&current) {
+            let text = current.text();
+            status.set_text(&text);
+            to_other.set_text(format!("Switch to {}", current.other_name));
+            let configured = current.problem.is_none();
+            to_pc.set_enabled(configured);
+            to_other.set_enabled(configured);
+            let _ = tray.set_tooltip(Some(format!("x-switch · {text}")));
+            let color = match current.side {
+                _ if !current.healthy() => AMBER,
+                Some(Side::Pc) => BLUE,
+                Some(Side::Other) => PURPLE,
+                None => GREY,
+            };
+            let _ = tray.set_icon(Some(icon(color)));
+            shown = Some(current);
+        }
+    }
+}
+
+/// A small monitor glyph in the given colour.
+fn icon(color: [u8; 3]) -> Icon {
+    const SIZE: usize = 32;
+    let mut rgba = vec![0u8; SIZE * SIZE * 4];
+    let mut fill = |x0: usize, y0: usize, x1: usize, y1: usize, rgb: [u8; 3]| {
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let at = (y * SIZE + x) * 4;
+                rgba[at..at + 3].copy_from_slice(&rgb);
+                rgba[at + 3] = 0xFF;
+            }
+        }
+    };
+    let dark = color.map(|channel| channel / 3);
+    fill(2, 4, 30, 23, dark); // bezel
+    fill(4, 6, 28, 21, color); // screen
+    fill(14, 23, 18, 26, dark); // stand
+    fill(9, 26, 23, 28, dark); // base
+    Icon::from_rgba(rgba, SIZE as u32, SIZE as u32).expect("icon dimensions match the buffer")
+}

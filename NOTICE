@@ -1,0 +1,8 @@
+x-switch
+Copyright 2026 Alexander North and x-switch contributors
+
+Original project code and documentation are licensed under Apache License 2.0
+unless otherwise noted.
+
+Third-party components, including the Rust crates this project depends on,
+retain their own licenses.

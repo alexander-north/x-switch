@@ -1,0 +1,68 @@
+//! USB device presence, used to tell which computer the USB switch is pointing at.
+
+use crate::win::{from_wide, wide};
+use std::io;
+use windows_sys::Win32::Devices::DeviceAndDriverInstallation::{
+    CM_Get_Device_ID_ListW, CM_Get_Device_ID_List_SizeW, CM_Locate_DevNodeW,
+    CM_GETIDLIST_FILTER_ENUMERATOR, CM_GETIDLIST_FILTER_PRESENT, CM_LOCATE_DEVNODE_NORMAL,
+    CR_BUFFER_SMALL, CR_NO_SUCH_DEVNODE, CR_SUCCESS,
+};
+
+fn error(what: &str, code: u32) -> io::Error {
+    io::Error::other(format!("{what} failed with CONFIGRET {code}"))
+}
+
+/// Whether the device with this instance ID is currently connected.
+pub fn present(instance_id: &str) -> io::Result<bool> {
+    let id = wide(instance_id);
+    let mut node = 0u32;
+    // SAFETY: `id` is NUL-terminated and outlives the call.
+    match unsafe { CM_Locate_DevNodeW(&mut node, id.as_ptr(), CM_LOCATE_DEVNODE_NORMAL) } {
+        CR_SUCCESS => Ok(true),
+        CR_NO_SUCH_DEVNODE => Ok(false),
+        code => Err(error("CM_Locate_DevNodeW", code)),
+    }
+}
+
+/// Whether any of the given devices is connected.
+pub fn any_present(instance_ids: &[String]) -> io::Result<bool> {
+    for id in instance_ids {
+        if present(id)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Instance IDs of every connected USB device.
+pub fn connected() -> io::Result<Vec<String>> {
+    let filter = wide("USB");
+    let flags = CM_GETIDLIST_FILTER_ENUMERATOR | CM_GETIDLIST_FILTER_PRESENT;
+    // The list can grow between sizing and reading, so retry a few times.
+    for _ in 0..4 {
+        let mut len = 0u32;
+        // SAFETY: `filter` is NUL-terminated; `len` is a valid out pointer.
+        let code = unsafe { CM_Get_Device_ID_List_SizeW(&mut len, filter.as_ptr(), flags) };
+        if code != CR_SUCCESS {
+            return Err(error("CM_Get_Device_ID_List_SizeW", code));
+        }
+        let mut buffer = vec![0u16; len as usize];
+        // SAFETY: `buffer` holds exactly `len` UTF-16 units.
+        let code =
+            unsafe { CM_Get_Device_ID_ListW(filter.as_ptr(), buffer.as_mut_ptr(), len, flags) };
+        match code {
+            CR_SUCCESS => {
+                let mut ids: Vec<String> = buffer
+                    .split(|&unit| unit == 0)
+                    .filter(|id| !id.is_empty())
+                    .map(from_wide)
+                    .collect();
+                ids.sort();
+                return Ok(ids);
+            }
+            CR_BUFFER_SMALL => continue,
+            code => return Err(error("CM_Get_Device_ID_ListW", code)),
+        }
+    }
+    Err(io::Error::other("USB device list kept changing"))
+}
