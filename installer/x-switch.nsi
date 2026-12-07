@@ -17,7 +17,8 @@ Unicode true
 !define PUBLISHER "x-switch contributors"
 !define UNINST_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\x-switch"
 !define RUN_KEY "Software\Microsoft\Windows\CurrentVersion\Run"
-!define ROOT "${__FILEDIR__}\.."
+; makensis changes into this script's directory before compiling, so paths are relative to it.
+!define ROOT ".."
 
 !include "MUI2.nsh"
 !include "LogicLib.nsh"
