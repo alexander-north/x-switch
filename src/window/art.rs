@@ -51,6 +51,30 @@ impl Image {
         self.panel(rect, r, c, c)
     }
 
+    // Let the same hills fade into the page title.
+    pub fn horizon(&mut self, night: bool) {
+        let s = self.scale;
+        for j in 0..((78. * s) as i32).min(self.height) {
+            let y = j as f32 / s;
+            for i in (192. * s) as i32..self.width {
+                let x = i as f32 / s;
+                let fade = ((x - 192.) / 140.).clamp(0., 1.) * ((78. - y) / 24.).clamp(0., 1.);
+                let sky = landscape(night, x, (x - 326.) / 68., y / 68., 75., s);
+                self.pixels[(j * self.width + i) as usize] = mix(BG, sky, fade);
+            }
+        }
+        for (x, y) in [
+            (292., 15.),
+            (308., 21.),
+            (357., 28.),
+            (373., 12.),
+            (271., 25.),
+            (342., 9.),
+        ] {
+            self.solid([x, y, 1.7, 1.7], 0.85, CREAM)
+        }
+    }
+
     /// One continuous landscape across the screens. Switch to moonlight on the other input.
     pub fn panorama(&mut self, count: usize, night: bool) {
         let s = self.scale;
@@ -103,45 +127,9 @@ impl Image {
             for i in (edge * s).round() as i32..((x + w - 3.) * s).round() as i32 {
                 let u = i as f32 / s;
                 let dx = (u - sun) / (h - 7.);
-                let ridge = |a: f32| {
-                    0.08 * (u * 0.052 + a).sin()
-                        + 0.04 * (u * 0.132 + a).cos()
-                        + 0.018 * (u * 0.315 + a).sin()
-                };
-                let hills = [
-                    0.58 + ridge(1.),
-                    0.69 + ridge(2.6),
-                    0.81 + ridge(4.),
-                    0.94 + ridge(6.),
-                ];
-                let colors = if night {
-                    [0x605495, 0x454174, 0x302f58, 0x1a1e3c]
-                } else {
-                    [0xe88059, 0xbb5054, 0x70384c, 0x3e283e]
-                };
                 for j in (top * s).round() as i32..((y + h - 4.) * s).round() as i32 {
                     let v = (j as f32 / s - top) / (h - 7.);
-                    let d = dx.hypot(v - 0.4);
-                    let mut sky = if night {
-                        mix(0x221e55, 0xea9ddd, v * 1.35)
-                    } else {
-                        mix(0xb64950, 0xffbe76, v * 1.7)
-                    };
-                    sky = mix(
-                        sky,
-                        if night { 0xc2b9ff } else { 0xffefac },
-                        (1. - d * 0.7).max(0.).powi(3),
-                    );
-                    let light = (0.185 - d) * (h - 7.) * s + 0.5;
-                    let crescent = if night {
-                        ((dx - 0.084).hypot(v - 0.335) - 0.16) * (h - 7.) * s + 0.5
-                    } else {
-                        1.
-                    };
-                    sky = mix(sky, 0xfff5ce, light.min(crescent));
-                    for (horizon, color) in hills.iter().zip(colors) {
-                        sky = mix(sky, color, (v - horizon) * h * s + 0.5);
-                    }
+                    let sky = landscape(night, u, dx, v, h, s);
                     if i >= 0 && i < self.width && j >= 0 && j < self.height {
                         self.pixels[(j * self.width + i) as usize] = sky;
                     }
@@ -167,4 +155,43 @@ impl Image {
             self.solid([x, y, r * 2., r * 2.], r, mix(halo, CREAM, 0.69));
         }
     }
+}
+
+fn landscape(night: bool, u: f32, dx: f32, v: f32, h: f32, s: f32) -> u32 {
+    let ridge = |a: f32| {
+        0.08 * (u * 0.052 + a).sin() + 0.04 * (u * 0.132 + a).cos() + 0.018 * (u * 0.315 + a).sin()
+    };
+    let hills = [
+        0.58 + ridge(1.),
+        0.69 + ridge(2.6),
+        0.81 + ridge(4.),
+        0.94 + ridge(6.),
+    ];
+    let colors = if night {
+        [0x605495, 0x454174, 0x302f58, 0x1a1e3c]
+    } else {
+        [0xe88059, 0xbb5054, 0x70384c, 0x3e283e]
+    };
+    let d = dx.hypot(v - 0.4);
+    let mut sky = if night {
+        mix(0x221e55, 0xea9ddd, v * 1.35)
+    } else {
+        mix(0xb64950, 0xffbe76, v * 1.7)
+    };
+    sky = mix(
+        sky,
+        if night { 0xc2b9ff } else { 0xffefac },
+        (1. - d * 0.7).max(0.).powi(3),
+    );
+    let light = (0.185 - d) * (h - 7.) * s + 0.5;
+    let crescent = if night {
+        ((dx - 0.084).hypot(v - 0.335) - 0.16) * (h - 7.) * s + 0.5
+    } else {
+        1.
+    };
+    sky = mix(sky, 0xfff5ce, light.min(crescent));
+    for (horizon, color) in hills.iter().zip(colors) {
+        sky = mix(sky, color, (v - horizon) * h * s + 0.5);
+    }
+    sky
 }

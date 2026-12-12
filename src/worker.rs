@@ -16,7 +16,7 @@ const CONFIG_INTERVAL: Duration = Duration::from_secs(2);
 
 pub enum Command {
     Wake,
-    Detect,
+    Detect(std::sync::mpsc::Sender<Inventory>),
     Switch(Side),
     Quit,
 }
@@ -187,11 +187,8 @@ fn watch(commands: &Receiver<Command>, shared: &Shared, notifications: bool) {
             reload_if_changed(&path, &mut stamp, &mut loaded, shared);
             next_config = now + CONFIG_INTERVAL;
         }
-        if matches!(command, Some(Command::Detect)) {
-            match write_detected_report() {
-                Ok(path) => win::open(&path),
-                Err(error) => log!("Could not list devices: {error}"),
-            }
+        if let Some(Command::Detect(reply)) = command {
+            let _ = reply.send(detect(loaded.as_ref().map(|state| &state.config)));
             wait = Duration::ZERO;
             continue;
         }
@@ -455,38 +452,39 @@ fn route(state: &mut Loaded, attempt: Attempt, power: u32) -> Vec<MonitorStatus>
     results
 }
 
-/// Write a report of the monitors and USB devices Windows can see, for filling in the config.
-fn write_detected_report() -> io::Result<PathBuf> {
-    let mut text = String::from(
-        "x-switch: detected devices\r\n\r\n\
-         MONITORS (copy `device` into a [[monitors]] section)\r\n\r\n",
-    );
-    let monitors = Monitors::open()?;
-    for monitor in monitors.iter() {
-        let input = monitor.input().map_or_else(
-            || "no DDC/CI reply (enable DDC/CI in the monitor's menu)".into(),
-            |code| format!("0x{code:02X} ({})", input_name(code)),
-        );
-        let _ = write!(
-            text,
-            "{}\r\n  device = '{}'\r\n  current input = {input}\r\n\r\n",
-            monitor.description, monitor.device
-        );
+pub struct Display {
+    pub description: String,
+    pub device: String,
+    pub input: Option<u8>,
+}
+
+pub struct Inventory {
+    pub displays: io::Result<Vec<Display>>,
+    pub usb: io::Result<Vec<String>>,
+}
+
+// Serialize DDC reads with switching. A failed display scan must not hide USB results.
+fn detect(config: Option<&Config>) -> Inventory {
+    let displays = Monitors::open().map(|monitors| {
+        monitors
+            .iter()
+            .map(|m| Display {
+                description: config
+                    .and_then(|c| {
+                        c.monitors
+                            .iter()
+                            .find(|item| item.device.eq_ignore_ascii_case(&m.device))
+                    })
+                    .map_or_else(|| m.description.clone(), |item| item.name.clone()),
+                device: m.device.clone(),
+                input: m.input(),
+            })
+            .collect()
+    });
+    Inventory {
+        displays,
+        usb: usb::connected(),
     }
-    if monitors.iter().next().is_none() {
-        text.push_str("(none found)\r\n\r\n");
-    }
-    text.push_str(
-        "USB DEVICES CONNECTED NOW\r\n\
-         Use Find USB switch in the tray to compare two snapshots automatically.\r\n\r\n",
-    );
-    for id in usb::connected()? {
-        let _ = write!(text, "'{id}'\r\n");
-    }
-    let path = win::data_dir().join("detected-devices.txt");
-    fs::create_dir_all(win::data_dir())?;
-    fs::write(&path, text)?;
-    Ok(path)
 }
 
 #[cfg(test)]
@@ -505,6 +503,24 @@ mod tests {
         reload_if_changed(&config_path(), &mut None, &mut loaded, &shared);
         let mut state = loaded.unwrap();
         assert!(usb::any_present(&state.config.usb_devices).unwrap());
+        let inventory = detect(Some(&state.config));
+        let connected = inventory.usb.unwrap();
+        let displays = inventory.displays.unwrap();
+        println!(
+            "Devices found {} monitors and {} USB devices",
+            displays.len(),
+            connected.len()
+        );
+        assert!(state
+            .config
+            .usb_devices
+            .iter()
+            .any(|id| connected.iter().any(|other| other.eq_ignore_ascii_case(id))));
+        for m in &state.config.monitors {
+            assert!(displays.iter().any(|d| d.description == m.name
+                && d.input == Some(m.pc_input)
+                && d.device.eq_ignore_ascii_case(&m.device)));
+        }
         let attempt = Attempt {
             side: Side::Pc,
             write: false,

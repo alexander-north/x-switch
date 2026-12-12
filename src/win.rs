@@ -1,14 +1,12 @@
 //! Small Win32 helpers shared by the platform modules.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::{env, io, ptr};
 use windows_sys::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND};
 use windows_sys::Win32::System::Registry::{
     RegDeleteKeyValueW, RegGetValueW, RegSetKeyValueW, HKEY_CURRENT_USER, REG_SZ, RRF_RT_REG_SZ,
 };
 use windows_sys::Win32::System::Threading::CreateMutexW;
-use windows_sys::Win32::UI::Shell::ShellExecuteW;
-use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
 pub const APP: &str = "x-switch";
 
@@ -49,22 +47,6 @@ pub fn single_instance() -> bool {
     unsafe {
         let handle = CreateMutexW(ptr::null(), 0, name.as_ptr());
         !handle.is_null() && GetLastError() != ERROR_ALREADY_EXISTS
-    }
-}
-
-/// Open a file or folder with its default program.
-pub fn open(path: &Path) {
-    let (verb, target) = (wide("open"), wide(&path.to_string_lossy()));
-    // SAFETY: both strings are NUL-terminated and outlive the call.
-    unsafe {
-        ShellExecuteW(
-            ptr::null_mut(),
-            verb.as_ptr(),
-            target.as_ptr(),
-            ptr::null(),
-            ptr::null(),
-            SW_SHOWNORMAL,
-        );
     }
 }
 
@@ -126,21 +108,4 @@ pub fn set_autostart(enabled: bool) -> io::Result<()> {
             (command.len() * 2) as u32,
         )
     })
-}
-
-pub fn dialog(title: &str, text: &str, confirm: bool) -> bool {
-    use windows_sys::Win32::UI::WindowsAndMessaging::{
-        MessageBoxW, IDOK, MB_ICONINFORMATION, MB_OK, MB_OKCANCEL,
-    };
-    let (title, text) = (wide(title), wide(text));
-    let buttons = if confirm { MB_OKCANCEL } else { MB_OK };
-    // SAFETY: the strings live until the modal dialog closes.
-    unsafe {
-        MessageBoxW(
-            ptr::null_mut(),
-            text.as_ptr(),
-            title.as_ptr(),
-            buttons | MB_ICONINFORMATION,
-        ) == IDOK
-    }
 }

@@ -2,6 +2,7 @@
 use super::{art::*, *};
 use windows_sys::Win32::UI::Controls::{ODS_FOCUS, ODS_HOTLIGHT, ODS_SELECTED};
 
+pub(super) const FIELD: u32 = 0x322b29;
 const UI: &str = "Segoe UI";
 const ICON: &str = "Segoe MDL2 Assets";
 const SERIF: &str = "Palatino Linotype";
@@ -105,19 +106,74 @@ impl Frame {
     }
 }
 
-pub(super) fn body(dc: HDC, dpi: u32, view: &View) {
+pub(super) fn body(dc: HDC, dpi: u32, view: &View, scene: &Scene) {
     let s = &view.status;
     let night = s.side == Some(Side::Other);
     let accent = if night { 0xd2bafa } else { 0xffb784 };
     let scale = dpi as f32 / 96.;
     let mut image = Image::new(
         (WIDTH as f32 * scale).round() as i32,
-        (view.height() as f32 * scale).round() as i32,
+        (HEIGHT as f32 * scale).round() as i32,
         scale,
     );
+    image.solid([22., (HEIGHT - 73) as f32, 352., 1.], 0., 0x453733);
+    if view.screen != Page::Switch {
+        image.horizon(night);
+        if !scene.steps.is_empty() {
+            image.solid([45., 122., 1., 151.], 0., 0x6a5043);
+            for i in 0..3 {
+                image.solid(
+                    [27., 103. + i as f32 * 75., 37., 37.],
+                    18.5,
+                    if night { 0x44354e } else { 0x50362c },
+                )
+            }
+        }
+        for field in &scene.fields {
+            let [x, y, w, h] = field.bounds.map(|n| n as f32);
+            image.panel([x, y, w, h], 10., 0x685348, 0x51413c);
+            image.solid([x + 1., y + 1., w - 2., h - 2.], 9., FIELD);
+        }
+        Frame::draw(dc, image, scale, |f| {
+            f.text(
+                [22, 12, 250, 38],
+                &scene.title,
+                (SERIF, 27, 400),
+                CREAM,
+                DT_LEFT,
+            );
+            f.text(
+                [24, 48, 257, 20],
+                &scene.subtitle,
+                (UI, 13, 400),
+                MUTED,
+                DT_LEFT,
+            );
+            for (i, (label, sub)) in scene.steps.iter().enumerate() {
+                let y = 96 + i as i32 * 75;
+                f.text(
+                    [27, y + 7, 37, 37],
+                    &(i + 1).to_string(),
+                    (SERIF, 19, 600),
+                    accent,
+                    DT_CENTER,
+                );
+                f.text([81, y, 292, 25], label, (UI, 16, 600), CREAM, DT_LEFT);
+                f.text([81, y + 25, 292, 22], sub, (UI, 13, 400), MUTED, DT_LEFT);
+            }
+            for (x, y, label) in &scene.labels {
+                f.text([*x, *y, 374 - x, 22], label, (UI, 13, 500), MUTED, DT_LEFT);
+            }
+            if !scene.notice.is_empty() {
+                let text = scene.notice.replace(['\n', '\r'], " ");
+                f.text([23, 354, 350, 32], &text, (UI, 12, 500), accent, DT_LEFT);
+            }
+        });
+        return;
+    }
     image.panorama(s.monitor_count.max(1), night);
     let rows: Vec<_> = s.monitors.iter().skip(3 * view.page).take(3).collect();
-    let card_height = view.height() - 352;
+    let card_height = HEIGHT - 377;
     let row_h = card_height / (rows.len().max(1) as i32);
     image.panel(
         [22., 293., 352., card_height as f32],
@@ -194,7 +250,7 @@ pub(super) fn body(dc: HDC, dpi: u32, view: &View) {
                 [
                     "1    Find the USB hub with the switch on this PC.",
                     "2    Open Devices to see monitor paths and inputs.",
-                    "3    Open Config, add those values and save.",
+                    "3    Review your choices in Config and save.",
                 ]
             } else {
                 ["", "Waiting for monitor readings…", ""]
@@ -257,23 +313,41 @@ pub(super) fn button(item: &DRAWITEMSTRUCT, dpi: u32, b: &Button) {
     let mut image = Image::new(item.rcItem.right, item.rcItem.bottom, scale);
     let [_, _, w, h] = b.bounds;
     let (width, height) = (w as f32, h as f32);
+    let nav = b.bounds[1] == HEIGHT - 64;
+    let toggle = matches!(b.action, Action::Checks | Action::Login);
     let primary = h == 48;
+    let card = b.detail.is_some();
+    let tab = b.glyph == '\0';
     let focused = item.itemState & ODS_FOCUS != 0;
     let pressed = item.itemState & (ODS_SELECTED | ODS_HOTLIGHT) != 0;
     let night = b.action == Action::Other;
-    let (border, top, bottom, ink) = if b.active || b.action == Action::Find {
+    let (border, top, bottom, ink) = if nav || tab {
+        if b.active {
+            (0x614538, 0x49342e, 0x392a27, 0xffbd8c)
+        } else if nav {
+            (BG, BG, BG, 0xc7b2a8)
+        } else {
+            (0x483b36, 0x302a28, 0x302a28, MUTED)
+        }
+    } else if b.active && !toggle {
         if night {
             (0xf4e4ff, 0xe1caff, 0xb292ef, 0x312040)
         } else {
             (0xffe4b0, 0xffcd9e, 0xf59a69, 0x3e2117)
         }
-    } else if primary {
+    } else if card || toggle {
+        (0x54453f, 0x382f2c, 0x302927, CREAM)
+    } else if primary || h >= 32 {
         (0x69554d, 0x413634, 0x322b2a, CREAM)
     } else {
         (BG, BG, BG, MUTED)
     };
     let rect = [0., 0., width, height];
-    let r = if primary { 13. } else { 8. };
+    let r = if primary || card || nav || toggle {
+        12.
+    } else {
+        9.
+    };
     image.solid(rect, r, if focused { CREAM } else { border });
     let margin = if focused { 2. } else { 1. };
     let tint = |color| {
@@ -289,41 +363,101 @@ pub(super) fn button(item: &DRAWITEMSTRUCT, dpi: u32, b: &Button) {
         tint(top),
         tint(bottom),
     );
+    if toggle {
+        image.solid(
+            [width - 54., height / 2. - 10., 39., 20.],
+            10.,
+            if b.active { 0xffb17a } else { 0x76645c },
+        );
+        image.solid(
+            [
+                width - if b.active { 33. } else { 51. },
+                height / 2. - 7.,
+                14.,
+                14.,
+            ],
+            7.,
+            if b.active { 0x472821 } else { CREAM },
+        );
+    }
+    if card {
+        image.solid([12., 10., 34., 34.], 17., 0x493832);
+    }
     Frame::draw(item.hDC, image, scale, |f| {
-        let icon_x = if b.action == Action::Find {
-            (w - 144) / 2
-        } else if primary {
-            13
-        } else {
-            5
-        };
-        let label_x = icon_x + if primary { 29 } else { 23 };
-        let right = if b.active { 32 } else { 7 };
-        f.text(
-            [icon_x, 0, 22, h],
-            &b.glyph.to_string(),
-            (ICON, if primary { 18 } else { 15 }, 400),
-            ink,
-            DT_CENTER,
-        );
-        f.text(
-            [label_x, 0, w - label_x - right, h],
-            &b.label,
-            (
-                UI,
-                if primary { 15 } else { 13 },
-                if primary { 600 } else { 500 },
-            ),
-            ink,
-            DT_LEFT,
-        );
-        if b.active {
+        let icon = |x, y, w, h, size, color| {
             f.text(
-                [w - 32, 0, 22, h],
-                "\u{e73e}",
-                (ICON, 14, 600),
+                [x, y, w, h],
+                &b.glyph.to_string(),
+                (ICON, size, 400),
+                color,
+                DT_CENTER,
+            )
+        };
+        if nav {
+            icon(0, 5, w, 24, 17, ink);
+            f.text(
+                [0, 28, w, 21],
+                &b.label,
+                (UI, 12, if b.active { 600 } else { 400 }),
                 ink,
                 DT_CENTER,
+            );
+        } else if let Some(sub) = &b.detail {
+            let color = match b.glyph {
+                '\u{e73e}' => 0x9bdfb9,
+                '\u{e7ba}' => 0xff976d,
+                _ => 0xffbe91,
+            };
+            icon(12, 10, 34, 34, 16, color);
+            f.text([58, 6, w - 94, 22], &b.label, (UI, 14, 600), CREAM, DT_LEFT);
+            f.text([58, 27, w - 94, 20], sub, (UI, 12, 400), MUTED, DT_LEFT);
+            f.text(
+                [w - 32, 0, 22, h],
+                "\u{e76c}",
+                (ICON, 12, 400),
+                MUTED,
+                DT_CENTER,
+            );
+        } else if toggle {
+            icon(12, 0, 26, h, 17, 0xffbb8d);
+            f.text([48, 0, w - 109, h], &b.label, (UI, 14, 500), CREAM, DT_LEFT);
+        } else if tab {
+            f.text([0, 0, w, h], &b.label, (UI, 13, 600), ink, DT_CENTER);
+        } else if b.label.is_empty() {
+            icon(0, 0, w, h, 14, ink)
+        } else if primary {
+            let x = if w > 200 { (w - 144) / 2 } else { 13 };
+            icon(x, 0, 22, h, 18, ink);
+            let check = b.active && w < 200;
+            f.text(
+                [x + 29, 0, w - x - if check { 61 } else { 36 }, h],
+                &b.label,
+                (UI, 15, 600),
+                ink,
+                DT_LEFT,
+            );
+            if check {
+                f.text(
+                    [w - 32, 0, 22, h],
+                    "\u{e73e}",
+                    (ICON, 14, 600),
+                    ink,
+                    DT_CENTER,
+                )
+            }
+        } else {
+            let x = if w <= 115 {
+                7
+            } else {
+                (w - b.label.chars().count() as i32 * 7 - 25).max(14) / 2
+            };
+            icon(x, 0, 20, h, 14, ink);
+            f.text(
+                [x + 25, 0, w - x - 28, h],
+                &b.label,
+                (UI, if h < 36 { 12 } else { 14 }, 600),
+                ink,
+                DT_LEFT,
             );
         }
     });

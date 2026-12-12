@@ -1,7 +1,7 @@
-A small window for x-switch
+Everything in one window
 
-- Left-click the tray icon or use the Start menu to open the control window. Right-click still opens the full tray menu.
-- Select either computer to move the monitors. The landscape changes between sunset and moonlight, and a check mark confirms the switch.
-- See USB status and each display's last input together. Config, Devices and Log are one click away.
-- The first-run view guides you through finding the USB switch and configuring monitors.
-- Close the window or press Esc to keep switching in the background. Start at login stays quiet.
+- Switch, Config, Devices, Log and More now have their own views.
+- Edit computer names, USB IDs and display inputs in Config. Review your changes before saving.
+- Find your USB hub and add detected devices to Config without copying paths.
+- Read recent activity in Log. Select an entry for full details and timings.
+- Use More for start at login, updates, release notes and Quit. Right-clicking the tray icon still opens the tray menu.

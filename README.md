@@ -48,7 +48,11 @@ With a configured switch and all monitors on this PC, `cargo test --locked read_
 
 The config file is `%APPDATA%\x-switch\config.toml`. It is created with a commented template on first run. The log is `%LOCALAPPDATA%\x-switch\x-switch.log`.
 
-Use "Show detected devices" to list monitor paths, input codes and USB instance IDs. For "Find USB switch", start with the switch on this PC, click OK, switch away within 10 seconds and stay away for at least 15 seconds. Return to see which IDs disappeared between snapshots. Choose a hub that consistently disappears and copy its line into the config. Other devices disconnected during the test may also appear.
+1. In **Devices**, choose **Find USB switch** with the switch on this PC. Start the comparison, switch away within 10 seconds and stay away for at least 15 seconds. On return, select a hub that consistently disappears and choose **Use in Config**. Other devices disconnected during the test may also appear.
+2. In **Devices → Displays**, select each monitor and choose **Use in Config**. A new display starts with the detected input for this PC if available. Check both input codes and give each display a name.
+3. Review **Config → General** and **Displays**, then choose **Save changes**. Drafts survive navigation until you reload or quit. Reload discards the draft and reads the file again.
+
+You can also edit the TOML file directly. This example configures one monitor.
 
 ```toml
 other_name = "Mac"            # label for the other computer
@@ -61,7 +65,7 @@ pc_input = 0x0F      # DisplayPort 1
 other_input = 0x12   # HDMI 2
 ```
 
-Add one `[[monitors]]` section per monitor. Use nonblank USB IDs, monitor names and device paths. Saved changes are picked up within a few seconds. If an editor locks the file, x-switch retries and keeps using the last loaded settings. Common input codes (they vary by monitor; "Show detected devices" shows the current one):
+Add one `[[monitors]]` section per monitor. Use nonblank USB IDs, monitor names and device paths. Saved changes are picked up within a few seconds. If an editor locks the file, x-switch retries and keeps using the last loaded settings. Input codes vary by model. Devices shows the current one when the monitor replies.
 
 | Code | Input |
 | --- | --- |
@@ -77,7 +81,7 @@ Left-click the tray icon or launch x-switch from the Start menu to open the wind
 
 Select a computer to switch all monitors. A check mark shows the verified destination. The USB status is separate because a manual switch can leave the keyboard and monitors on different computers. The display list shows each monitor's last input and verification result. Use Next for more than three monitors.
 
-Config, Devices and Log open the same files as the tray menu. More opens the full menu. Close the window or press Esc to return to the tray. Choose Quit to exit.
+Use the bottom tabs to move between **Switch**, **Config**, **Devices**, **Log** and **More**. Log shows the newest events first. Select a row to read or copy the full entry. More includes start at login, updates, release notes, USB discovery and Quit. The matching tray shortcuts open these views directly. Close the window or press Esc to return to the tray.
 
 ## Tray menu
 
