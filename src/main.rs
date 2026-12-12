@@ -8,6 +8,7 @@ compile_error!("x-switch only supports Windows");
 mod config;
 mod core;
 mod ddc;
+mod events;
 mod log;
 mod update;
 mod usb;
@@ -19,7 +20,7 @@ use crate::core::Side;
 use crate::worker::{Command, Status};
 use std::sync::{mpsc, Arc, Mutex};
 use std::{mem, panic, ptr, thread};
-use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem};
+use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu};
 use tray_icon::{Icon, TrayIconBuilder};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, GetMessageW, PostQuitMessage, SetTimer, TranslateMessage, MSG,
@@ -48,9 +49,11 @@ fn main() {
 
     let shared = Arc::new(Mutex::new(Status::new()));
     let (commands, receiver) = mpsc::channel();
+    let notifications = events::Notifications::register(commands.clone());
+    let listens = notifications.listens_for_usb();
     let worker = {
         let shared = Arc::clone(&shared);
-        thread::spawn(move || worker::run(receiver, shared))
+        thread::spawn(move || worker::run(receiver, shared, listens))
     };
 
     let updates = Arc::new(Mutex::new(update::State::Idle));
@@ -77,6 +80,10 @@ fn run_tray(
     update_commands: &mpsc::Sender<update::Command_>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let status = MenuItem::new("Starting…", false, None);
+    let monitors = Submenu::new("Monitor status", false);
+    let discover = MenuItem::new("Find USB switch…", true, None);
+    let mut comparing = None::<thread::JoinHandle<()>>;
+    let notes = MenuItem::new("Release notes", true, None);
     let to_pc = MenuItem::new("Switch to this PC", true, None);
     let to_other = MenuItem::new("Switch to the other computer", true, None);
     let autostart = CheckMenuItem::new("Start at login", true, win::autostart_enabled(), None);
@@ -88,6 +95,7 @@ fn run_tray(
     let menu = Menu::new();
     menu.append_items(&[
         &status,
+        &monitors,
         &PredefinedMenuItem::separator(),
         &to_pc,
         &to_other,
@@ -96,6 +104,8 @@ fn run_tray(
         &open_config,
         &open_log,
         &detect,
+        &discover,
+        &notes,
         &update_item,
         &PredefinedMenuItem::separator(),
         &quit,
@@ -139,10 +149,33 @@ fn run_tray(
             } else if id == open_log.id() {
                 win::open(&log::path());
             } else if id == detect.id() {
-                match worker::write_detected_report() {
-                    Ok(path) => win::open(&path),
-                    Err(error) => log!("Could not list devices: {error}"),
-                }
+                let _ = commands.send(Command::Detect);
+            } else if id == discover.id() && comparing.is_none() {
+                discover.set_enabled(false);
+                comparing = Some(thread::spawn(|| {
+                    if let Err(error) = usb::compare_snapshots() {
+                        log!("USB comparison failed: {error}");
+                        win::dialog("Find USB switch", &error.to_string(), false);
+                    }
+                }));
+            } else if id == notes.id() {
+                let (version, body) = match &shown_update {
+                    update::State::Available(release) => {
+                        (release.version.clone(), release.notes.clone())
+                    }
+                    _ => (
+                        update::CURRENT.into(),
+                        include_str!("../docs/RELEASE_NOTES.md").into(),
+                    ),
+                };
+                thread::spawn(move || {
+                    let text = if body.trim().is_empty() {
+                        "No notes were published for this release."
+                    } else {
+                        &body
+                    };
+                    win::dialog(&format!("x-switch {version} release notes"), text, false);
+                });
             } else if id == update_item.id() {
                 let available = matches!(shown_update, update::State::Available(_));
                 let _ = update_commands.send(if available {
@@ -156,6 +189,10 @@ fn run_tray(
             }
         }
 
+        if comparing.as_ref().is_some_and(|task| task.is_finished()) {
+            comparing = None;
+            discover.set_enabled(true);
+        }
         let update_now = updates.lock().unwrap_or_else(|e| e.into_inner()).clone();
         if update_now != shown_update {
             if update_now == update::State::Handover {
@@ -163,6 +200,10 @@ fn run_tray(
                 // SAFETY: called on the thread that owns the message loop.
                 unsafe { PostQuitMessage(0) };
             }
+            notes.set_text(match &update_now {
+                update::State::Available(r) => format!("Release notes for {}", r.version),
+                _ => "Release notes".to_owned(),
+            });
             update_item.set_text(update_text(&update_now));
             update_item.set_enabled(!matches!(
                 update_now,
@@ -176,7 +217,16 @@ fn run_tray(
             let text = current.text();
             status.set_text(&text);
             to_other.set_text(format!("Switch to {}", current.other_name));
-            let configured = current.problem.is_none();
+            if shown.as_ref().map(|s| &s.monitors) != Some(&current.monitors) {
+                for _ in monitors.items() {
+                    monitors.remove_at(0);
+                }
+                for detail in &current.monitors {
+                    monitors.append(&MenuItem::new(detail.text.replace('&', "&&"), false, None))?;
+                }
+                monitors.set_enabled(!current.monitors.is_empty());
+            }
+            let configured = current.configured;
             to_pc.set_enabled(configured);
             to_other.set_enabled(configured);
             let _ = tray.set_tooltip(Some(format!("x-switch · {text}")));
@@ -224,4 +274,19 @@ fn icon(color: [u8; 3]) -> Icon {
     fill(14, 23, 18, 26, dark); // stand
     fill(9, 26, 23, 28, dark); // base
     Icon::from_rgba(rgba, SIZE as u32, SIZE as u32).expect("icon dimensions match the buffer")
+}
+
+#[cfg(test)]
+fn test_dir(name: &str) -> std::path::PathBuf {
+    let dir = std::path::Path::new(".tmp").join(format!(
+        "test-{name}-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(".tmp").unwrap();
+    std::fs::create_dir(&dir).unwrap();
+    dir
 }

@@ -127,3 +127,20 @@ pub fn set_autostart(enabled: bool) -> io::Result<()> {
         )
     })
 }
+
+pub fn dialog(title: &str, text: &str, confirm: bool) -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        MessageBoxW, IDOK, MB_ICONINFORMATION, MB_OK, MB_OKCANCEL,
+    };
+    let (title, text) = (wide(title), wide(text));
+    let buttons = if confirm { MB_OKCANCEL } else { MB_OK };
+    // SAFETY: the strings live until the modal dialog closes.
+    unsafe {
+        MessageBoxW(
+            ptr::null_mut(),
+            text.as_ptr(),
+            title.as_ptr(),
+            buttons | MB_ICONINFORMATION,
+        ) == IDOK
+    }
+}

@@ -4,9 +4,10 @@ x-switch is a small Windows system-tray app that moves your monitors to the righ
 
 ## How it works
 
-- x-switch watches for the USB devices listed in the config. If any of them is present, the switch is on this PC.
+- x-switch listens for USB changes and checks periodically as a fallback. If any configured device is present, the switch is on this PC.
 - When that changes, it sets each monitor's input with DDC/CI VCP code `0x60` (input select).
-- It reads the input back to verify each switch and retries a few times if the monitor did not change.
+- An early read checks whether each monitor switched. A monitor that stops replying after accepting a command gets extra time before another write. The log records input codes and timings.
+- After wake, x-switch discards pending commands, waits three seconds, and starts watching again. A failed USB check blocks automatic switching until detection recovers. Manual switching remains available.
 
 ## Install
 
@@ -14,7 +15,7 @@ Download `x-switch_<version>_x64-setup.exe` from the [latest release](https://gi
 
 ## Updates
 
-x-switch checks GitHub Releases for a newer version about a minute after it starts and every 12 hours. "Check for updates" in the tray menu checks immediately. A new version is downloaded and verified against a signature, then installed only when you choose "Install update" in the tray menu; x-switch then restarts as the new version. `x-switch.exe --update` checks and installs from the command line. Set `check_for_updates = false` in the config to turn off the automatic checks.
+x-switch checks GitHub Releases for a newer version about a minute after it starts and every 12 hours. "Check for updates" in the tray menu checks immediately. "Release notes" shows the available update's notes, or the installed version's notes when there is no offer. Choosing "Install update" downloads the installer, verifies its signature, installs it and restarts x-switch. `x-switch.exe --update` checks and installs from the command line. Set `check_for_updates = false` in the config to turn off the automatic checks. Unreadable or malformed TOML defers background checks.
 
 ## Build from source
 
@@ -41,11 +42,13 @@ cargo test --locked
 python -m unittest discover -s tests/release -v
 ```
 
+With a configured switch and all monitors on this PC, `cargo test --locked read_only_desk_check -- --ignored --nocapture` checks USB presence and monitor inputs without changing them.
+
 ## Configure
 
 The config file is `%APPDATA%\x-switch\config.toml`. It is created with a commented template on first run. The log is `%LOCALAPPDATA%\x-switch\x-switch.log`.
 
-Use "Show detected devices" in the tray menu to find the values to enter. It writes and opens a text file listing the DDC-capable monitors (with their device interface path and current input code) and the connected USB devices (instance IDs). To identify the switch's hub, compare the list with the switch on this PC and on the other computer.
+Use "Show detected devices" to list monitor paths, input codes and USB instance IDs. For "Find USB switch", start with the switch on this PC, click OK, switch away within 10 seconds and stay away for at least 15 seconds. Return to see which IDs disappeared between snapshots. Choose a hub that consistently disappears and copy its line into the config. Other devices disconnected during the test may also appear.
 
 ```toml
 other_name = "Mac"            # label for the other computer
@@ -58,7 +61,7 @@ pc_input = 0x0F      # DisplayPort 1
 other_input = 0x12   # HDMI 2
 ```
 
-Add one `[[monitors]]` section per monitor. Saved changes to the config are picked up within a few seconds. Common input codes (they vary by monitor; "Show detected devices" shows the current one):
+Add one `[[monitors]]` section per monitor. Use nonblank USB IDs, monitor names and device paths. Saved changes are picked up within a few seconds. If an editor locks the file, x-switch retries and keeps using the last loaded settings. Common input codes (they vary by monitor; "Show detected devices" shows the current one):
 
 | Code | Input |
 | --- | --- |
@@ -70,15 +73,17 @@ Add one `[[monitors]]` section per monitor. Saved changes to the config are pick
 
 ## Tray menu
 
-The tray icon is blue while the monitors are on this PC, purple while they are on the other computer, amber when a switch could not be verified or the config needs attention, and grey until the switch has been seen. Its tooltip shows the status. Right-click it for:
+The tray icon is blue while the monitors are on this PC, purple while they are on the other computer, amber when switching, USB detection or configuration needs attention, and grey until the switch has been seen. Its tooltip shows the status. Right-click it for:
 
-- the current status
+- the current status and a Monitor status submenu with the last readback for each configured monitor
 - Switch to this PC
 - Switch to the other computer (labelled with `other_name`)
 - Start at login (adds x-switch to the per-user Run registry key)
 - Open config
 - Open log
 - Show detected devices
+- Find USB switch
+- Release notes
 - Check for updates
 - Quit
 
@@ -88,7 +93,7 @@ The tray icon is blue while the monitors are on this PC, purple while they are o
 - This PC must be on and awake for switching in either direction.
 - The monitors must have DDC/CI enabled in their on-screen menu.
 - Only one instance runs at a time.
-- If the switch is not on this PC when x-switch starts, the monitors are left alone until it has been seen here once.
+- If the switch is not on this PC when x-switch starts or resumes, the monitors are left alone until it has been seen here once.
 
 ## Releasing
 

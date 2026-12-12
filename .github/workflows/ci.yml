@@ -224,10 +224,12 @@ jobs:
           RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
           GH_REPO: ${{ github.repository }}
           MAIN_SHA: ${{ github.sha }}
+          RELEASE_SHA: ${{ needs.prepare.outputs.commit }}
         run: |
           python3 scripts/release.py --tag "$RELEASE_TAG"
           # Only the latest main revision may become the update feed.
           test "$(gh api repos/$GH_REPO/commits/main --jq .sha)" = "$MAIN_SHA"
+          test "$(gh api repos/$GH_REPO/git/ref/tags/$RELEASE_TAG --jq .object.sha)" = "$RELEASE_SHA"
           # A successful rerun does not overwrite an existing published release.
           if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then exit 0; fi
           test -f release-assets/latest.json

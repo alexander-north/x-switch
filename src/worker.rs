@@ -1,9 +1,9 @@
 //! The background thread: watches the USB switch and moves the monitors.
 
 use crate::config::Config;
-use crate::core::{Outcome, Router, Side};
+use crate::core::{Attempt, MonitorRetry, Outcome, Router, Side};
 use crate::ddc::Monitors;
-use crate::{log, usb, win};
+use crate::{events, log, usb, win};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
@@ -11,12 +11,12 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 use std::{fs, io, panic, thread};
 
-/// How often the USB switch is checked.
-const POLL: Duration = Duration::from_millis(400);
-/// Polls between checks of the config file's modification time.
-const CONFIG_CHECK_EVERY: u32 = 5;
+const FAST_POLL: Duration = Duration::from_millis(400);
+const CONFIG_INTERVAL: Duration = Duration::from_secs(2);
 
 pub enum Command {
+    Wake,
+    Detect,
     Switch(Side),
     Quit,
 }
@@ -33,8 +33,10 @@ pub enum Phase {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Status {
     pub other_name: String,
-    /// Set while the app cannot work, e.g. the config file is incomplete.
-    pub problem: Option<String>,
+    pub config_error: Option<String>,
+    pub configured: bool,
+    pub usb_error: bool,
+    pub monitors: Vec<MonitorStatus>,
     pub side: Option<Side>,
     pub phase: Phase,
 }
@@ -43,7 +45,10 @@ impl Status {
     pub fn new() -> Self {
         Status {
             other_name: "the other computer".into(),
-            problem: None,
+            config_error: None,
+            configured: false,
+            usb_error: false,
+            monitors: Vec::new(),
             side: None,
             phase: Phase::Idle,
         }
@@ -57,8 +62,11 @@ impl Status {
     }
 
     pub fn text(&self) -> String {
-        if let Some(problem) = &self.problem {
+        if let Some(problem) = &self.config_error {
             return problem.clone();
+        }
+        if self.usb_error {
+            return "USB detection failed, retrying".into();
         }
         match (self.side, self.phase) {
             (Some(side), Phase::Switching) => format!("Switching to {}…", self.name(side)),
@@ -69,7 +77,7 @@ impl Status {
     }
 
     pub fn healthy(&self) -> bool {
-        self.problem.is_none() && self.phase != Phase::Failed
+        self.config_error.is_none() && !self.usb_error && self.phase != Phase::Failed
     }
 }
 
@@ -112,14 +120,17 @@ pub fn input_name(code: u8) -> String {
 
 /// Run the worker until told to quit. A panic is logged and the worker restarts, so a bug
 /// cannot leave a healthy-looking tray icon with nothing behind it.
-pub fn run(commands: Receiver<Command>, shared: Shared) {
+pub fn run(commands: Receiver<Command>, shared: Shared, notifications: bool) {
     loop {
-        let attempt = panic::catch_unwind(panic::AssertUnwindSafe(|| watch(&commands, &shared)));
+        let attempt = panic::catch_unwind(panic::AssertUnwindSafe(|| {
+            watch(&commands, &shared, notifications)
+        }));
         if attempt.is_ok() {
             return;
         }
         update(&shared, |s| {
-            s.problem = Some("Internal error; restarting (see log)".into())
+            *s = Status::new();
+            s.config_error = Some("Internal error; restarting (see log)".into())
         });
         thread::sleep(Duration::from_secs(5));
     }
@@ -128,77 +139,165 @@ pub fn run(commands: Receiver<Command>, shared: Shared) {
 struct Loaded {
     config: Config,
     router: Router,
+    retries: Vec<MonitorRetry>,
+    last_inputs: Vec<Option<u8>>,
+    started: Instant,
 }
 
-fn watch(commands: &Receiver<Command>, shared: &Shared) {
+fn watch(commands: &Receiver<Command>, shared: &Shared, notifications: bool) {
     let path = config_path();
-    let mut stamp: Option<io::Result<SystemTime>> = None;
+    let mut stamp = None;
     let mut loaded: Option<Loaded> = None;
-    let mut ticks = 0u32;
-    log!("Listening for the USB switch");
+    let mut next_config = Instant::now();
+    let mut power = events::power();
+    let mut settle_until = Instant::now();
+    let mut wait = Duration::ZERO;
+    let mut usb_failed = false;
+    log!("Listening for the USB switch (notifications: {notifications})");
     loop {
-        let requested = match commands.recv_timeout(POLL) {
-            Ok(Command::Switch(side)) => Some(side),
+        let waiting_since = SystemTime::now();
+        let command = match commands.recv_timeout(wait) {
             Ok(Command::Quit) | Err(RecvTimeoutError::Disconnected) => return,
+            Ok(cmd) => Some(cmd),
             Err(RecvTimeoutError::Timeout) => None,
         };
-
-        if ticks.is_multiple_of(CONFIG_CHECK_EVERY) {
-            reload_if_changed(&path, &mut stamp, &mut loaded, shared);
+        let now = Instant::now();
+        let current_power = events::power();
+        if power != current_power
+            || waiting_since
+                .elapsed()
+                .is_ok_and(|gap| gap > Duration::from_secs(10))
+        {
+            power = current_power;
+            log!("Power transition or long gap, clearing pending switches");
+            if let Some(state) = loaded.as_mut() {
+                state.reset(shared);
+            }
+            settle_until = now + Duration::from_secs(3);
         }
-        ticks = ticks.wrapping_add(1);
-        let Some(Loaded { config, router }) = loaded.as_mut() else {
+        wait = CONFIG_INTERVAL;
+        if power & 1 != 0 {
+            continue;
+        }
+        if now >= next_config {
+            reload_if_changed(&path, &mut stamp, &mut loaded, shared);
+            next_config = now + CONFIG_INTERVAL;
+        }
+        if matches!(command, Some(Command::Detect)) {
+            match write_detected_report() {
+                Ok(path) => win::open(&path),
+                Err(error) => log!("Could not list devices: {error}"),
+            }
+            wait = Duration::ZERO;
+            continue;
+        }
+        let Some(state) = loaded.as_mut() else {
             continue;
         };
-
-        match usb::any_present(&config.usb_devices) {
+        let manual = if let Some(Command::Switch(side)) = command {
+            Some(side)
+        } else {
+            None
+        };
+        let now = Instant::now();
+        if now < settle_until && manual.is_none() {
+            wait = settle_until - now;
+            continue;
+        }
+        if manual.is_some() {
+            settle_until = now;
+        }
+        match usb::any_present(&state.config.usb_devices) {
             Ok(present) => {
-                if router.usb_present() != Some(present) {
-                    log!(
-                        "USB switch is on {}",
-                        if present {
-                            "this PC"
-                        } else {
-                            &config.other_name
-                        }
-                    );
+                if usb_failed {
+                    log!("USB detection recovered");
+                    usb_failed = false;
+                    update(shared, |s| s.usb_error = false);
                 }
-                router.observe_usb(present, Instant::now());
+                if state.router.usb_present() != Some(present) {
+                    log!("USB switch {}", if present { "present" } else { "absent" });
+                }
+                state.router.observe_usb(present, Instant::now());
             }
             Err(error) => {
-                log!("Could not check the USB switch: {error}");
-                thread::sleep(Duration::from_secs(2));
+                if !usb_failed {
+                    log!("Could not check the USB switch: {error}");
+                    usb_failed = true;
+                }
+                update(shared, |s| s.usb_error = true);
+                state.router.usb_error();
             }
         }
-        if let Some(side) = requested {
-            log!("Switch to {} requested from the menu", name(config, side));
-            router.request(side, Instant::now());
+        if let Some(side) = manual {
+            log!(
+                "Switch to {} requested from the menu",
+                name(&state.config, side)
+            );
+            state.router.request(side, Instant::now());
         }
+        if let Some(attempt) = state.router.poll(Instant::now()) {
+            state.perform(attempt, shared, power);
+        }
+        let now = Instant::now();
+        // A removal notification can precede removal of the device node.
+        if !notifications || matches!(command, Some(Command::Wake)) || usb_failed {
+            wait = FAST_POLL;
+        }
+        wait = wait.min(next_config.saturating_duration_since(now));
+        if let Some(due) = state.router.next_due() {
+            wait = wait.min(due.saturating_duration_since(now));
+        }
+    }
+}
 
-        let Some(attempt) = router.poll(Instant::now()) else {
-            continue;
-        };
+impl Loaded {
+    fn reset(&mut self, shared: &Shared) {
+        self.router = Router::new();
+        update(shared, |s| {
+            s.side = None;
+            s.phase = Phase::Idle;
+            s.monitors.clear();
+        });
+    }
+
+    fn perform(&mut self, attempt: Attempt, shared: &Shared, power: u32) {
         if attempt.first {
+            self.started = Instant::now();
+            self.retries.fill(MonitorRetry::default());
             update(shared, |s| {
                 s.side = Some(attempt.side);
                 s.phase = Phase::Switching;
+                s.monitors.clear();
             });
         }
-        let verified = route(config, attempt.side, attempt.write);
-        match router.report(verified, Instant::now()) {
+        let details = route(self, attempt, power);
+        if events::power() != power {
+            return;
+        }
+        let verified =
+            details.len() == self.config.monitors.len() && details.iter().all(|m| m.verified);
+        let phase = match self.router.report(verified, Instant::now()) {
             Outcome::Verified => {
-                log!("Verified all monitors on {}", name(config, attempt.side));
-                update(shared, |s| s.phase = Phase::Verified);
+                log!(
+                    "Verified all monitors on {} in {} ms",
+                    name(&self.config, attempt.side),
+                    self.started.elapsed().as_millis()
+                );
+                Phase::Verified
             }
-            Outcome::Retrying => {}
+            Outcome::Retrying => Phase::Switching,
             Outcome::GaveUp => {
                 log!(
-                    "Could not verify all monitors on {}; waiting for the next switch",
-                    name(config, attempt.side)
+                    "Could not verify all monitors on {}",
+                    name(&self.config, attempt.side)
                 );
-                update(shared, |s| s.phase = Phase::Failed);
+                Phase::Failed
             }
-        }
+        };
+        update(shared, |s| {
+            s.phase = phase;
+            s.monitors = details;
+        });
     }
 }
 
@@ -211,25 +310,44 @@ fn name(config: &Config, side: Side) -> &str {
 
 fn reload_if_changed(
     path: &Path,
-    stamp: &mut Option<io::Result<SystemTime>>,
+    stamp: &mut Option<SystemTime>,
     loaded: &mut Option<Loaded>,
     shared: &Shared,
 ) {
-    let current = fs::metadata(path).and_then(|m| m.modified());
-    let unchanged = match (&*stamp, &current) {
-        (Some(Ok(old)), Ok(new)) => old == new,
-        (Some(Err(_)), Err(_)) => true,
-        _ => false,
-    };
-    if unchanged {
+    let modified = fs::metadata(path).and_then(|m| m.modified()).ok();
+    if modified.is_some() && *stamp == modified {
         return;
     }
-    *stamp = Some(current);
-    let parsed = fs::read_to_string(path)
-        .map_err(|e| format!("cannot read config: {e}"))
-        .and_then(|text| Config::parse(&text));
-    match parsed {
+    let text = match fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) => {
+            if error.kind() == io::ErrorKind::NotFound {
+                *loaded = None;
+                update(shared, |s| {
+                    if s.configured {
+                        *s = Status::new()
+                    }
+                });
+            }
+            // A writer may hold the file exclusively. Retry even without another mtime change.
+            *stamp = None;
+            let message = format!("Cannot read config ({error}), retrying");
+            update(shared, |s| {
+                if s.config_error.as_ref() != Some(&message) {
+                    log!("{message}");
+                }
+                s.config_error = Some(message);
+            });
+            return;
+        }
+    };
+    *stamp = modified;
+    match Config::parse(&text) {
         Ok(config) => {
+            if loaded.as_ref().is_some_and(|old| old.config == config) {
+                update(shared, |s| s.config_error = None);
+                return;
+            }
             log!(
                 "Configuration loaded: {} monitor(s), {} USB device ID(s)",
                 config.monitors.len(),
@@ -238,8 +356,12 @@ fn reload_if_changed(
             update(shared, |s| {
                 *s = Status::new();
                 s.other_name = config.other_name.clone();
+                s.configured = true;
             });
             *loaded = Some(Loaded {
+                retries: vec![MonitorRetry::default(); config.monitors.len()],
+                last_inputs: vec![None; config.monitors.len()],
+                started: Instant::now(),
                 config,
                 router: Router::new(),
             });
@@ -248,54 +370,79 @@ fn reload_if_changed(
             log!("Configuration problem: {error}");
             update(shared, |s| {
                 *s = Status::new();
-                s.problem = Some(format!("Config needs attention: {error}"));
+                s.config_error = Some(format!("Config needs attention: {error}"));
             });
             *loaded = None;
         }
     }
 }
 
-/// One pass over the configured monitors. Returns whether all of them are on the target input.
-fn route(config: &Config, side: Side, write: bool) -> bool {
-    let monitors = match Monitors::open() {
-        Ok(monitors) => monitors,
-        Err(error) => {
-            log!("Could not list monitors: {error}");
-            return false;
+#[derive(Clone, Debug, PartialEq)]
+pub struct MonitorStatus {
+    pub text: String,
+    verified: bool,
+}
+
+fn route(state: &mut Loaded, attempt: Attempt, power: u32) -> Vec<MonitorStatus> {
+    let monitors = Monitors::open()
+        .inspect_err(|error| log!("Could not list monitors: {error}"))
+        .ok();
+    let mut results = Vec::new();
+    for (index, ((wanted, (device, target)), retry)) in state
+        .config
+        .monitors
+        .iter()
+        .zip(state.config.targets(attempt.side))
+        .zip(&mut state.retries)
+        .enumerate()
+    {
+        if events::power() != power {
+            break;
         }
-    };
-    let mut verified = 0;
-    for (wanted, (device, target)) in config.monitors.iter().zip(config.targets(side)) {
-        let Some(monitor) = monitors.find(device) else {
-            if !write {
-                log!("{}: not found among the connected monitors", wanted.name);
-            }
-            continue;
+        let start = Instant::now();
+        let monitor = monitors.as_ref().and_then(|list| list.find(device));
+        let input = monitor.and_then(|m| m.input());
+        let read_ms = start.elapsed().as_millis();
+        let verified = input == Some(target);
+        let current = match (monitor, input) {
+            (_, Some(code)) => format!("{} (0x{code:02X})", input_name(code)),
+            (None, _) => "not found".into(),
+            _ => "no DDC/CI reply".into(),
         };
-        let current = monitor.input();
-        if current == Some(target) {
-            verified += 1;
-        } else if write {
-            let accepted = monitor.set_input(target);
-            log!(
-                "{} -> {}: command {}",
-                wanted.name,
-                input_name(target),
-                if accepted { "accepted" } else { "failed" }
-            );
-        } else {
-            log!(
-                "{}: still on {}",
-                wanted.name,
-                current.map_or_else(|| "an unknown input (no reply)".into(), input_name)
-            );
+        let mut text = format!("{}: {}", wanted.name, current);
+        if let Some(code) = input {
+            state.last_inputs[index] = Some(code);
+        } else if let Some(code) = state.last_inputs[index] {
+            let _ = write!(text, " (last read {})", input_name(code));
         }
+        if verified {
+            text.push_str(" — verified");
+        } else {
+            let _ = write!(text, " — wanted {}", input_name(target));
+            if let Some(monitor) = monitor {
+                if retry.should_send(attempt, input, target) && events::power() == power {
+                    let accepted = monitor.set_input(target);
+                    retry.sent(accepted);
+                    text.push_str(if accepted {
+                        " (command accepted)"
+                    } else {
+                        " (command failed)"
+                    });
+                }
+            }
+        }
+        log!(
+            "{text}, read {read_ms} ms, pass {} ms, elapsed {} ms",
+            start.elapsed().as_millis(),
+            state.started.elapsed().as_millis()
+        );
+        results.push(MonitorStatus { text, verified });
     }
-    verified == config.monitors.len()
+    results
 }
 
 /// Write a report of the monitors and USB devices Windows can see, for filling in the config.
-pub fn write_detected_report() -> io::Result<PathBuf> {
+fn write_detected_report() -> io::Result<PathBuf> {
     let mut text = String::from(
         "x-switch: detected devices\r\n\r\n\
          MONITORS (copy `device` into a [[monitors]] section)\r\n\r\n",
@@ -317,8 +464,7 @@ pub fn write_detected_report() -> io::Result<PathBuf> {
     }
     text.push_str(
         "USB DEVICES CONNECTED NOW\r\n\
-         To find the switch, open this report once with the switch on this PC and once with it\r\n\
-         on the other computer. The IDs that disappear belong to the switch; one is enough.\r\n\r\n",
+         Use Find USB switch in the tray to compare two snapshots automatically.\r\n\r\n",
     );
     for id in usb::connected()? {
         let _ = write!(text, "'{id}'\r\n");
@@ -327,4 +473,94 @@ pub fn write_detected_report() -> io::Result<PathBuf> {
     fs::create_dir_all(win::data_dir())?;
     fs::write(&path, text)?;
     Ok(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::windows::fs::OpenOptionsExt;
+
+    const VALID: &str =
+        "usb_devices=['id']\n[[monitors]]\nname='m'\ndevice='d'\npc_input=15\nother_input=18";
+
+    #[test]
+    #[ignore = "requires a configured desk with the switch and displays on this PC"]
+    fn read_only_desk_check() {
+        let shared = Arc::new(Mutex::new(Status::new()));
+        let mut loaded = None;
+        reload_if_changed(&config_path(), &mut None, &mut loaded, &shared);
+        let mut state = loaded.unwrap();
+        assert!(usb::any_present(&state.config.usb_devices).unwrap());
+        let attempt = Attempt {
+            side: Side::Pc,
+            write: false,
+            first: false,
+        };
+        let details = route(&mut state, attempt, events::power());
+        assert_eq!(details.len(), state.config.monitors.len());
+        for detail in details {
+            println!("{}", detail.text);
+            assert!(detail.verified);
+        }
+    }
+
+    #[test]
+    fn transient_lock_retries_without_another_edit() {
+        let dir = crate::test_dir("reload");
+        let path = dir.join("config.toml");
+        fs::write(&path, VALID).unwrap();
+        let shared = Arc::new(Mutex::new(Status::new()));
+        let (mut stamp, mut loaded) = (None, None);
+        let lock = || {
+            fs::OpenOptions::new()
+                .read(true)
+                .share_mode(0)
+                .open(&path)
+                .unwrap()
+        };
+        let handle = lock();
+        reload_if_changed(&path, &mut stamp, &mut loaded, &shared);
+        assert!(loaded.is_none() && stamp.is_none());
+        drop(handle);
+        reload_if_changed(&path, &mut stamp, &mut loaded, &shared);
+        assert!(shared.lock().unwrap().configured);
+        let handle = lock();
+        stamp = None;
+        reload_if_changed(&path, &mut stamp, &mut loaded, &shared);
+        assert!(loaded.is_some() && shared.lock().unwrap().config_error.is_some());
+        drop(handle);
+        reload_if_changed(&path, &mut stamp, &mut loaded, &shared);
+        assert!(shared.lock().unwrap().config_error.is_none());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn power_reset_forgets_departure_and_waits_for_a_real_arrival() {
+        let t = Instant::now();
+        let shared = Arc::new(Mutex::new(Status::new()));
+        let mut state = Loaded {
+            config: Config::parse(VALID).unwrap(),
+            router: Router::new(),
+            retries: vec![MonitorRetry::default()],
+            last_inputs: vec![None],
+            started: t,
+        };
+        state.router.observe_usb(true, t);
+        state.router.observe_usb(false, t + Duration::from_secs(5));
+        state.reset(&shared);
+        let wake = t + Duration::from_secs(35056);
+        state.router.observe_usb(false, wake);
+        assert!(state.router.poll(wake + Duration::from_secs(30)).is_none());
+        state
+            .router
+            .observe_usb(true, wake + Duration::from_secs(31));
+        assert_eq!(
+            state
+                .router
+                .poll(wake + Duration::from_secs(33))
+                .unwrap()
+                .side,
+            Side::Pc
+        );
+    }
 }

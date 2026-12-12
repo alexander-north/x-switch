@@ -16,13 +16,36 @@ const SETTLE_LEFT: Duration = Duration::from_millis(2000);
 /// Pause between attempts, long enough for a monitor to finish changing input.
 const RETRY_GAP: Duration = Duration::from_millis(2500);
 /// Attempts per switch. The last one only reads back, so a slow monitor can still verify.
-const ATTEMPTS: u8 = 5;
+const ATTEMPTS: u8 = 6;
+const EARLY_CHECK: Duration = Duration::from_millis(1200);
+
+/// An accepted write may temporarily silence DDC. Give it one normal retry
+/// interval to recover. A definite wrong input or a failed write can retry sooner.
+#[derive(Debug, Default, Clone)]
+pub struct MonitorRetry {
+    accepted: bool,
+}
+
+impl MonitorRetry {
+    pub fn should_send(&mut self, attempt: Attempt, input: Option<u8>, target: u8) -> bool {
+        if !attempt.write || input == Some(target) {
+            return false;
+        }
+        let wait = self.accepted && input.is_none();
+        self.accepted = false;
+        !wait
+    }
+
+    pub fn sent(&mut self, accepted: bool) {
+        self.accepted = accepted;
+    }
+}
 
 /// One pass over the monitors that the caller should perform now.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Attempt {
     pub side: Side,
-    /// False on the final pass: read the inputs back but send nothing.
+    /// The early check and final pass only read back.
     pub write: bool,
     /// True on the first pass of a switch.
     pub first: bool,
@@ -43,6 +66,7 @@ pub struct Router {
     target: Option<Side>,
     remaining: u8,
     due: Option<Instant>,
+    manual: bool,
 }
 
 impl Router {
@@ -52,7 +76,18 @@ impl Router {
 
     /// Feed the latest USB reading. A change of state starts a switch after a settling delay.
     pub fn observe_usb(&mut self, present: bool, now: Instant) {
+        let settled = now + if present { SETTLE_ARRIVED } else { SETTLE_LEFT };
         if self.usb_present == Some(present) {
+            // Recovering from an error must not replenish the retry budget.
+            if self.remaining > 0 && self.due.is_none() {
+                self.due = Some(settled);
+            }
+            return;
+        }
+        if self.manual && self.usb_present.is_none() && self.remaining > 0 {
+            // The first reliable sample establishes a baseline, not a change.
+            self.usb_present = Some(present);
+            self.seen_on_pc |= present;
             return;
         }
         self.usb_present = Some(present);
@@ -60,21 +95,31 @@ impl Router {
         // If the switch has never been seen here, its absence says nothing about where the
         // monitors belong (it may simply be unplugged), so leave them alone.
         if self.seen_on_pc {
-            self.start(
-                if present { Side::Pc } else { Side::Other },
-                now + if present { SETTLE_ARRIVED } else { SETTLE_LEFT },
-            );
+            self.start(if present { Side::Pc } else { Side::Other }, settled);
         } else {
             self.remaining = 0;
         }
     }
 
+    /// Pause pending automatic work until a successful reading starts a new settling period.
+    pub fn usb_error(&mut self) {
+        if !self.manual {
+            self.due = None;
+        }
+    }
+
+    pub fn next_due(&self) -> Option<Instant> {
+        self.due.filter(|_| self.remaining > 0)
+    }
+
     /// Start a switch requested from the menu, regardless of where the USB switch is.
     pub fn request(&mut self, side: Side, now: Instant) {
         self.start(side, now);
+        self.manual = true;
     }
 
     fn start(&mut self, side: Side, due: Instant) {
+        self.manual = false;
         self.target = Some(side);
         self.remaining = ATTEMPTS;
         self.due = Some(due);
@@ -85,7 +130,7 @@ impl Router {
         let (side, due) = (self.target?, self.due?);
         (self.remaining > 0 && now >= due).then_some(Attempt {
             side,
-            write: self.remaining > 1,
+            write: self.remaining > 1 && self.remaining != ATTEMPTS - 1,
             first: self.remaining == ATTEMPTS,
         })
     }
@@ -97,7 +142,13 @@ impl Router {
             return Outcome::Verified;
         }
         self.remaining = self.remaining.saturating_sub(1);
-        self.due = Some(now + RETRY_GAP);
+        self.due = Some(
+            now + match self.remaining {
+                n if n == ATTEMPTS - 1 => EARLY_CHECK,
+                n if n == ATTEMPTS - 2 => RETRY_GAP - EARLY_CHECK,
+                _ => RETRY_GAP,
+            },
+        );
         if self.remaining == 0 {
             Outcome::GaveUp
         } else {
@@ -183,7 +234,7 @@ mod tests {
         for pass in 1..=ATTEMPTS {
             let attempt = r.poll(now).expect("a pass is due");
             assert_eq!(attempt.first, pass == 1);
-            assert_eq!(attempt.write, pass < ATTEMPTS);
+            assert_eq!(attempt.write, pass != 2 && pass < ATTEMPTS);
             writes += u8::from(attempt.write);
             let outcome = r.report(false, now);
             assert_eq!(
@@ -194,10 +245,13 @@ mod tests {
                     Outcome::Retrying
                 }
             );
-            assert_eq!(r.poll(now + RETRY_GAP - ms(1)), None);
-            now += RETRY_GAP;
+            if pass < ATTEMPTS {
+                now = r.next_due().unwrap();
+                assert_eq!(r.poll(now - ms(1)), None);
+            }
         }
-        assert_eq!(writes, ATTEMPTS - 1);
+        assert_eq!(writes, 4);
+        assert_eq!(now, t + ms(10_000));
         assert_eq!(r.poll(now + ms(60_000)), None);
     }
 
@@ -215,6 +269,51 @@ mod tests {
         let attempt = r.poll(t + ms(1600)).unwrap();
         assert_eq!(attempt.side, Side::Pc);
         assert!(attempt.first);
+    }
+
+    #[test]
+    fn failed_usb_sample_blocks_automatic_but_not_manual_attempts() {
+        let t = Instant::now();
+        let mut r = Router::new();
+        r.observe_usb(true, t);
+        r.observe_usb(false, t + ms(400));
+        r.usb_error();
+        assert_eq!(r.poll(t + ms(3000)), None);
+        assert_eq!(r.next_due(), None);
+        r.observe_usb(false, t + ms(3100));
+        assert_eq!(r.poll(t + ms(5000)), None);
+        assert_eq!(r.poll(t + ms(5100)).unwrap().side, Side::Other);
+        r.report(false, t + ms(5100));
+        r.usb_error();
+        assert_eq!(r.poll(t + ms(9000)), None);
+        r.observe_usb(false, t + ms(9000));
+        assert!(!r.poll(t + ms(11000)).unwrap().first);
+        r.request(Side::Pc, t + ms(11100));
+        r.usb_error();
+        assert_eq!(r.poll(t + ms(11100)).unwrap().side, Side::Pc);
+    }
+
+    #[test]
+    fn early_check_never_rewrites_and_silent_monitor_gets_a_grace_pass() {
+        let t = Instant::now();
+        let mut r = Router::new();
+        let mut retry = MonitorRetry::default();
+        r.request(Side::Pc, t);
+        let attempt = r.poll(t).unwrap();
+        assert!(retry.should_send(attempt, None, 15));
+        retry.sent(true);
+        r.report(false, t);
+        let early = r.poll(t + ms(1200)).unwrap();
+        assert!(!retry.should_send(early, Some(18), 15));
+        r.report(false, t + ms(1200));
+        let normal = r.poll(t + ms(2500)).unwrap();
+        assert!(!retry.should_send(normal, None, 15));
+        assert!(retry.should_send(normal, None, 15));
+        retry.sent(false);
+        assert!(retry.should_send(normal, None, 15));
+        retry.sent(true);
+        assert!(retry.should_send(normal, Some(18), 15));
+        assert!(!retry.should_send(normal, Some(15), 15));
     }
 
     #[test]
