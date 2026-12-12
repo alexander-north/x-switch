@@ -44,6 +44,21 @@ def stamp(root, number):
     return version
 
 
+def check_existing_tag(root, tag, existing, stamped):
+    """A retry may differ in commit time only. Compare raw headers even in shallow clones."""
+    subprocess.run(['git', 'fetch', '--no-tags', '--depth=1', 'origin', f'refs/tags/{tag}'],
+                   cwd=root, check=True)
+
+    def identity(ref):
+        data = subprocess.check_output(['git', 'cat-file', '-p', ref], cwd=root)
+        headers = data.split(b'\n\n', 1)[0].splitlines()
+        return [line for line in headers if line.startswith((b'tree ', b'parent '))]
+
+    expected = identity(stamped)
+    if len(expected) != 2 or identity(existing) != expected:
+        raise ValueError(f'{tag} does not match the expected main parent and stamped tree')
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('number', type=int)
@@ -59,7 +74,9 @@ def main():
     tag = f'v{version}'
     existing = subprocess.check_output(['git', 'ls-remote', 'origin', f'refs/tags/{tag}'], cwd=ROOT, text=True).strip()
     if existing:
-        sha = existing.split()[0]
+        previous = existing.split()[0]
+        check_existing_tag(ROOT, tag, previous, sha)
+        sha = previous
     else:
         subprocess.run(['git', 'push', 'origin', f'{sha}:refs/tags/{tag}'], cwd=ROOT, check=True)
     with args.output.open('a', encoding='utf-8') as output:

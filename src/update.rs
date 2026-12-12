@@ -27,12 +27,15 @@ struct Feed {
     version: String,
     url: String,
     signature: String,
+    #[serde(default)]
+    notes: String,
 }
 
 /// A newer release, as described by the feed. Not yet trusted: see [`install`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Release {
     pub version: String,
+    pub notes: String,
     url: String,
     signature: String,
 }
@@ -114,6 +117,7 @@ fn parse_feed(text: &str, current: &str) -> Result<Option<Release>, String> {
     }
     Ok(Some(Release {
         version: feed.version,
+        notes: feed.notes,
         url: feed.url,
         signature: feed.signature,
     }))
@@ -175,11 +179,8 @@ pub fn run_from_command_line() -> i32 {
 }
 
 fn automatic_checks_enabled() -> bool {
-    // An unreadable config should not switch update checks off.
-    fs::read_to_string(worker::config_path())
-        .ok()
-        .and_then(|text| Config::parse_lenient(&text))
-        .is_none_or(|config| config.check_for_updates)
+    // Defer background checks if the user preference cannot be read.
+    fs::read_to_string(worker::config_path()).is_ok_and(|text| Config::updates_enabled(&text))
 }
 
 /// The updater thread: periodic checks, plus checks and installs requested from the menu.
@@ -258,6 +259,13 @@ mod tests {
         assert_eq!(offered.version, "0.1.9");
         assert_eq!(offered.url, good);
         assert_eq!(offered.signature, "sig");
+        assert_eq!(offered.notes, "n");
+        let legacy = feed("0.1.9", good).replace(r#""notes":"n","#, "");
+        assert!(parse_feed(&legacy, "0.1.8")
+            .unwrap()
+            .unwrap()
+            .notes
+            .is_empty());
 
         assert_eq!(parse_feed(&feed("0.1.9", good), "0.1.9"), Ok(None));
         assert_eq!(parse_feed(&feed("0.1.9", good), "0.2.0"), Ok(None));

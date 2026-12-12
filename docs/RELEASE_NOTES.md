@@ -1,11 +1,12 @@
-# x-switch: first release
+Switching and monitor status
 
-x-switch is a small Windows tray app that moves your monitors to the right computer when you press the button on a USB switch shared with another computer. It changes the monitors' inputs over DDC/CI when the switch's USB hub leaves or returns to this PC.
+- USB changes now wake x-switch immediately, with periodic checks as a fallback. After sleep, x-switch clears pending switches and waits for USB devices to settle.
+- A failed USB check pauses automatic switching until detection recovers. Manual commands still work.
+- An earlier read checks for success. Slow monitors get extra time to respond before another command.
+- Open Monitor status in the tray to see each monitor’s last input and verification result. The log includes timings and rotates while the app runs.
 
-- **Tray icon and menu.** The icon colour shows where the monitors are and when something needs attention. The menu switches manually, opens the config and log, and lists detected monitors and USB devices to help with setup.
-- **Automatic switching with verification.** x-switch reads each monitor's input back after switching and retries if a monitor did not change.
-- **Start at login.** Turn it on from the tray menu or during installation.
-- **Installer.** Installs for the current user without administrator rights. Windows SmartScreen may warn because the installer is not Authenticode-signed.
-- **In-app updates.** Use "Check for updates" in the tray menu. Updates are downloaded from GitHub Releases, verified against a signature, and installed only when you choose.
+Setup and updates
 
-Verify downloads against `SHA256SUMS.txt`.
+- Find USB switch compares two snapshots so you can identify the hub without using the PC while switched away. Show detected devices now runs in the background.
+- Blank device IDs and monitor names are rejected. A temporary config lock no longer stops switching.
+- Release notes are available from the tray. Monitor configuration errors no longer override the automatic update preference.

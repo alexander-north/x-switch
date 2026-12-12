@@ -5,7 +5,7 @@ use serde::Deserialize;
 
 pub const TEMPLATE: &str = r#"# x-switch configuration. Saved changes are picked up within a few seconds.
 #
-# Use "Show detected devices" in the tray menu to find the values for this file.
+# Use "Find USB switch" for hub IDs and "Show detected devices" for monitor paths.
 
 # Label for the other computer in the tray menu.
 other_name = "Other computer"
@@ -61,9 +61,14 @@ fn default_other_name() -> String {
 }
 
 impl Config {
-    /// Read the settings without requiring the monitor setup to be complete.
-    pub fn parse_lenient(text: &str) -> Option<Self> {
-        toml::from_str(text).ok()
+    /// Only the update preference matters here. Ignore unrelated schema errors.
+    pub fn updates_enabled(text: &str) -> bool {
+        #[derive(Deserialize)]
+        struct Preferences {
+            #[serde(default = "default_true")]
+            check_for_updates: bool,
+        }
+        toml::from_str::<Preferences>(text).is_ok_and(|p| p.check_for_updates)
     }
 
     pub fn parse(text: &str) -> Result<Self, String> {
@@ -74,10 +79,26 @@ impl Config {
         if config.usb_devices.is_empty() {
             return Err("usb_devices is empty: add the USB switch's device instance ID".into());
         }
+        if config
+            .usb_devices
+            .iter()
+            .any(|id| id.trim().is_empty() || id.contains('\0'))
+        {
+            return Err("usb_devices contains a blank or invalid device ID".into());
+        }
         if config.monitors.is_empty() {
             return Err("no [[monitors]] sections: add one per monitor".into());
         }
         for (index, monitor) in config.monitors.iter().enumerate() {
+            if [&monitor.name, &monitor.device]
+                .iter()
+                .any(|v| v.trim().is_empty() || v.contains('\0'))
+            {
+                return Err(format!(
+                    "monitor {} needs a name and device path",
+                    index + 1
+                ));
+            }
             if monitor.pc_input == 0 || monitor.other_input == 0 {
                 return Err(format!(
                     "monitor \"{}\": input codes start at 1",
@@ -181,9 +202,25 @@ other_input = 0x11
     #[test]
     fn update_checks_default_on_and_are_readable_from_an_unfinished_config() {
         assert!(Config::parse(VALID).unwrap().check_for_updates);
-        assert!(Config::parse_lenient(TEMPLATE).unwrap().check_for_updates);
+        assert!(Config::updates_enabled(TEMPLATE));
         let off = TEMPLATE.replace("check_for_updates = true", "check_for_updates = false");
-        assert!(!Config::parse_lenient(&off).unwrap().check_for_updates);
-        assert!(Config::parse_lenient("not toml =").is_none());
+        assert!(!Config::updates_enabled(&off));
+        assert!(!Config::updates_enabled("not toml ="));
+        assert!(!Config::updates_enabled(&format!(
+            "{off}\n[[monitors]]\npc_inptu = 1"
+        )));
+        assert!(Config::updates_enabled(&format!("{VALID}\nextra = 3")));
+    }
+
+    #[test]
+    fn rejects_blank_identifiers_and_names() {
+        for bad in [
+            VALID.replace("usb_devices = [", "usb_devices = ['', "),
+            VALID.replace("usb_devices = [", "usb_devices = ['  ', "),
+            VALID.replace("left", "  "),
+            VALID.replace(r"\\?\DISPLAY#DELA198#1#{e6f07b5f}", ""),
+        ] {
+            assert!(Config::parse(&bad).is_err());
+        }
     }
 }

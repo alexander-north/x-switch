@@ -6,10 +6,10 @@ Every push to main runs CI and, when all checks pass, publishes a Windows releas
 
 The workflow is `.github/workflows/ci.yml`.
 
-1. **prepare** (push to main only): stamps `Cargo.toml` and `Cargo.lock` with `<major>.<minor>.<workflow run number>`, makes a version-only commit as github-actions[bot], and pushes only the tag `v<version>` for it. Main is not changed. A rerun reuses the existing tag. The run number must stay within 1–65535; before it reaches 65535, change the stamping scheme and start a new release series.
+1. **prepare** (push to main only): stamps `Cargo.toml` and `Cargo.lock` with `<major>.<minor>.<workflow run number>`, makes a version-only commit as github-actions[bot], and pushes only the tag `v<version>` for it. Main is not changed. A rerun reuses an existing tag only if its commit has the expected main parent and exactly the stamped file tree. The run number must stay within 1–65535; before it reaches 65535, change the stamping scheme and start a new release series.
 2. **windows**: runs the release script tests, checks the versions, runs `cargo fmt`, `clippy` and `cargo test`, builds the release exe and the NSIS installer, then installs it silently, starts the app, upgrades it while running, and uninstalls it. It uploads the unsigned installer as the `installer` artifact.
 3. **sign** (releases only, in the `release` environment): builds the signing tool without the key, signs the installer in a step that runs nothing else, verifies the signature against the committed public key and version, and assembles the installer, `.sig`, `latest.json` and `SHA256SUMS.txt` with `scripts/release.py --assemble`.
-4. **release** (push to main only): checks the checksums and versions, requires that main's head is still the built commit, and creates the release. It never overwrites an existing release.
+4. **release** (push to main only): checks the checksums and versions, checks that the source commit is still at the tip of main and that the tag still points at the built commit, and creates the release. It never overwrites an existing release.
 
 Pull requests and manual runs build and smoke-test an unsigned installer; they never sign or publish. A failed check means no release. Failed or superseded runs can leave a tag without a release and consume a patch number; gaps are normal.
 
@@ -39,7 +39,7 @@ The repository must be public so the app can download the feed and installers an
 
 ## How the client updates
 
-The app checks `https://github.com/alexander-north/x-switch/releases/latest/download/latest.json` about a minute after start and every 12 hours, unless `check_for_updates = false` is set in the config. "Check for updates" in the tray menu checks immediately. A newer version is downloaded, its signature is verified for that version, and it is installed only when the user chooses "Install update" in the tray menu. The installer runs silently, replaces the running app, and starts the new version. `x-switch.exe --update` checks and installs from the command line.
+The app checks `https://github.com/alexander-north/x-switch/releases/latest/download/latest.json` about a minute after start and every 12 hours, unless `check_for_updates = false` is set in the config. "Check for updates" in the tray menu checks immediately. Choosing "Install update" in the tray menu downloads the installer and verifies its signature for that version before installation. The installer runs silently, replaces the running app, and starts the new version. `x-switch.exe --update` checks and installs from the command line.
 
 ## Main-branch protection
 

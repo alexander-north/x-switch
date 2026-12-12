@@ -2,6 +2,7 @@
 import importlib.util
 from pathlib import Path
 import tempfile
+import subprocess
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -95,6 +96,36 @@ class StampTests(unittest.TestCase):
                         prepare.stamp(self.root, 5)
                     # A failed stamp writes neither file.
                     self.assertNotIn('1.4.5', self.read('Cargo.toml') + self.read('Cargo.lock'))
+
+    def test_reuse_requires_same_parent_and_tree_in_shallow_checkout(self):
+        def git(*args):
+            return subprocess.check_output(['git', '-c', 'user.name=test', '-c',
+                                            'user.email=test@example.com', *args],
+                                           cwd=self.root, text=True).strip()
+
+        git('init', '-q')
+        git('add', 'Cargo.toml', 'Cargo.lock')
+        tree = git('write-tree')
+        parent = git('commit-tree', tree, '-m', 'main')
+        other = git('commit-tree', tree, '-m', 'different main')
+        prepare.stamp(self.root, 7)
+        git('add', 'Cargo.toml', 'Cargo.lock')
+        stamped_tree = git('write-tree')
+        stamped = git('commit-tree', stamped_tree, '-p', parent, '-m', 'retry')
+        git('remote', 'add', 'origin', self.root.as_uri())
+        for label, base, contents, ok in [
+            ('valid', parent, stamped_tree, True),
+            ('wrong-base', other, stamped_tree, False),
+            ('wrong-files', parent, tree, False),
+        ]:
+            with self.subTest(label=label):
+                previous = git('commit-tree', contents, '-p', base, '-m', label)
+                git('tag', label, previous)
+                if ok:
+                    prepare.check_existing_tag(self.root, label, previous, stamped)
+                else:
+                    with self.assertRaisesRegex(ValueError, 'parent and stamped tree'):
+                        prepare.check_existing_tag(self.root, label, previous, stamped)
 
     def test_repository_files_can_be_stamped(self):
         for name in ['Cargo.toml', 'Cargo.lock']:
