@@ -46,6 +46,7 @@ Var IsUpgrade  ; 1 when the uninstall key already exists (upgrade or reinstall)
 !define MUI_COMPONENTSPAGE_NODESC
 
 !define MUI_FINISHPAGE_RUN "$INSTDIR\${APP_EXE}"
+!define MUI_FINISHPAGE_RUN_PARAMETERS "--window"
 !define MUI_FINISHPAGE_RUN_TEXT "Run x-switch"
 
 !insertmacro MUI_PAGE_COMPONENTS
@@ -123,7 +124,7 @@ Section "x-switch" SecMain
   File "${ROOT}\NOTICE"
   WriteUninstaller "$INSTDIR\uninstall.exe"
 
-  CreateShortcut "$SMPROGRAMS\x-switch.lnk" "$INSTDIR\${APP_EXE}"
+  CreateShortcut "$SMPROGRAMS\x-switch.lnk" "$INSTDIR\${APP_EXE}" "--window"
 
   WriteRegStr HKCU "${UNINST_KEY}" "DisplayName" "${APP_NAME}"
   WriteRegStr HKCU "${UNINST_KEY}" "DisplayVersion" "${VERSION}"

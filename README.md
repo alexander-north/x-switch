@@ -1,6 +1,6 @@
 # x-switch
 
-x-switch is a small Windows system-tray app that moves your monitors to the right computer when you press the button on a USB switch shared between two computers. When the switch's USB hub disappears from this PC, x-switch tells the configured monitors over DDC/CI to change to the other computer's input; when the hub comes back, it switches them back to this PC's input.
+x-switch is a small Windows app that moves your monitors between two computers when you press the button on a shared USB switch. It runs in the system tray and has a compact window for checking inputs and switching manually.
 
 ## How it works
 
@@ -71,10 +71,19 @@ Add one `[[monitors]]` section per monitor. Use nonblank USB IDs, monitor names 
 | `0x12` | HDMI 2 |
 | `0x1B` | USB-C |
 
+## Control window
+
+Left-click the tray icon or launch x-switch from the Start menu to open the window. From a source build, use `target\release\x-switch.exe --window`. Starting at login keeps the window hidden.
+
+Select a computer to switch all monitors. A check mark shows the verified destination. The USB status is separate because a manual switch can leave the keyboard and monitors on different computers. The display list shows each monitor's last input and verification result. Use Next for more than three monitors.
+
+Config, Devices and Log open the same files as the tray menu. More opens the full menu. Close the window or press Esc to return to the tray. Choose Quit to exit.
+
 ## Tray menu
 
 The tray icon is blue while the monitors are on this PC, purple while they are on the other computer, amber when switching, USB detection or configuration needs attention, and grey until the switch has been seen. Its tooltip shows the status. Right-click it for:
 
+- Open x-switch
 - the current status and a Monitor status submenu with the last readback for each configured monitor
 - Switch to this PC
 - Switch to the other computer (labelled with `other_name`)
