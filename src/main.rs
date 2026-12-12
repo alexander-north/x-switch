@@ -14,6 +14,7 @@ mod update;
 mod usb;
 mod verify;
 mod win;
+mod window;
 mod worker;
 
 use crate::core::Side;
@@ -21,7 +22,8 @@ use crate::worker::{Command, Status};
 use std::sync::{mpsc, Arc, Mutex};
 use std::{mem, panic, ptr, thread};
 use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu};
-use tray_icon::{Icon, TrayIconBuilder};
+use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use window::Action;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, GetMessageW, PostQuitMessage, SetTimer, TranslateMessage, MSG,
 };
@@ -40,6 +42,7 @@ fn main() {
         std::process::exit(update::run_from_command_line());
     }
     if !win::single_instance() {
+        window::show_existing();
         return;
     }
     log::init();
@@ -79,6 +82,10 @@ fn run_tray(
     updates: &update::Shared,
     update_commands: &mpsc::Sender<update::Command_>,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    let window = window::Window::create()
+        .map_err(|e| log!("Control window unavailable: {e}"))
+        .ok();
+    let open_window = MenuItem::new("Open x-switch", window.is_some(), None);
     let status = MenuItem::new("Starting…", false, None);
     let monitors = Submenu::new("Monitor status", false);
     let discover = MenuItem::new("Find USB switch…", true, None);
@@ -94,6 +101,7 @@ fn run_tray(
     let quit = MenuItem::new("Quit", true, None);
     let menu = Menu::new();
     menu.append_items(&[
+        &open_window,
         &status,
         &monitors,
         &PredefinedMenuItem::separator(),
@@ -111,11 +119,17 @@ fn run_tray(
         &quit,
     ])?;
     let tray = TrayIconBuilder::new()
-        .with_menu(Box::new(menu))
+        .with_menu(Box::new(menu.clone()))
+        .with_menu_on_left_click(window.is_none())
         .with_tooltip("x-switch")
         .with_icon(icon(GREY))
         .build()?;
 
+    if std::env::args().any(|a| a == "--window") {
+        if let Some(w) = &window {
+            w.show();
+        }
+    }
     let mut shown: Option<Status> = None;
     let mut shown_update = update::State::Idle;
     // SAFETY: a thread timer with no window or callback; it only wakes the loop below.
@@ -126,15 +140,55 @@ fn run_tray(
         if unsafe { GetMessageW(&mut message, ptr::null_mut(), 0, 0) } <= 0 {
             return Ok(());
         }
+        if window.as_ref().is_some_and(|w| w.keyboard(&message)) {
+            continue;
+        }
         // SAFETY: `message` was filled in by GetMessageW.
         unsafe {
             TranslateMessage(&message);
             DispatchMessageW(&message);
         }
 
-        while let Ok(event) = MenuEvent::receiver().try_recv() {
-            let id = event.id();
-            if id == to_pc.id() {
+        while let Ok(event) = TrayIconEvent::receiver().try_recv() {
+            if matches!(
+                event,
+                TrayIconEvent::Click {
+                    button: MouseButton::Left,
+                    button_state: MouseButtonState::Up,
+                    ..
+                }
+            ) {
+                if let Some(w) = &window {
+                    w.show();
+                }
+            }
+        }
+        // Route both surfaces through the same handlers and worker channels.
+        let mut clicked = window.as_ref().and_then(|w| match w.action(&message)? {
+            Action::Pc => Some(to_pc.id().clone()),
+            Action::Other => Some(to_other.id().clone()),
+            Action::Config => Some(open_config.id().clone()),
+            Action::Devices => Some(detect.id().clone()),
+            Action::Find => Some(discover.id().clone()),
+            Action::Log => Some(open_log.id().clone()),
+            Action::More => {
+                w.menu(&menu);
+                None
+            }
+            Action::Next => None,
+        });
+        while let Some(id) = clicked.take().or_else(|| {
+            MenuEvent::receiver()
+                .try_recv()
+                .ok()
+                .map(|event| event.id().clone())
+        }) {
+            let id = &id;
+            if id == open_window.id() {
+                if let Some(w) = &window {
+                    w.show();
+                }
+            } else if id == to_pc.id() {
                 let _ = commands.send(Command::Switch(Side::Pc));
             } else if id == to_other.id() {
                 let _ = commands.send(Command::Switch(Side::Other));
@@ -214,6 +268,9 @@ fn run_tray(
 
         let current = shared.lock().unwrap_or_else(|e| e.into_inner()).clone();
         if shown.as_ref() != Some(&current) {
+            if let Some(w) = &window {
+                w.refresh(&current);
+            }
             let text = current.text();
             status.set_text(&text);
             to_other.set_text(format!("Switch to {}", current.other_name));

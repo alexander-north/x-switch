@@ -36,6 +36,8 @@ pub struct Status {
     pub config_error: Option<String>,
     pub configured: bool,
     pub usb_error: bool,
+    pub usb_present: Option<bool>,
+    pub monitor_count: usize,
     pub monitors: Vec<MonitorStatus>,
     pub side: Option<Side>,
     pub phase: Phase,
@@ -48,6 +50,8 @@ impl Status {
             config_error: None,
             configured: false,
             usb_error: false,
+            usb_present: None,
+            monitor_count: 0,
             monitors: Vec::new(),
             side: None,
             phase: Phase::Idle,
@@ -215,6 +219,7 @@ fn watch(commands: &Receiver<Command>, shared: &Shared, notifications: bool) {
                     update(shared, |s| s.usb_error = false);
                 }
                 if state.router.usb_present() != Some(present) {
+                    update(shared, |s| s.usb_present = Some(present));
                     log!("USB switch {}", if present { "present" } else { "absent" });
                 }
                 state.router.observe_usb(present, Instant::now());
@@ -254,6 +259,7 @@ impl Loaded {
     fn reset(&mut self, shared: &Shared) {
         self.router = Router::new();
         update(shared, |s| {
+            s.usb_present = None;
             s.side = None;
             s.phase = Phase::Idle;
             s.monitors.clear();
@@ -357,6 +363,7 @@ fn reload_if_changed(
                 *s = Status::new();
                 s.other_name = config.other_name.clone();
                 s.configured = true;
+                s.monitor_count = config.monitors.len();
             });
             *loaded = Some(Loaded {
                 retries: vec![MonitorRetry::default(); config.monitors.len()],
@@ -380,7 +387,9 @@ fn reload_if_changed(
 #[derive(Clone, Debug, PartialEq)]
 pub struct MonitorStatus {
     pub text: String,
-    verified: bool,
+    pub verified: bool,
+    pub name: String,
+    pub input: String,
 }
 
 fn route(state: &mut Loaded, attempt: Attempt, power: u32) -> Vec<MonitorStatus> {
@@ -436,7 +445,12 @@ fn route(state: &mut Loaded, attempt: Attempt, power: u32) -> Vec<MonitorStatus>
             start.elapsed().as_millis(),
             state.started.elapsed().as_millis()
         );
-        results.push(MonitorStatus { text, verified });
+        results.push(MonitorStatus {
+            text,
+            verified,
+            name: wanted.name.clone(),
+            input: input.map(input_name).unwrap_or(current),
+        });
     }
     results
 }

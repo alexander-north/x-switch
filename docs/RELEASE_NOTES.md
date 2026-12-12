@@ -1,12 +1,7 @@
-Switching and monitor status
+A small window for x-switch
 
-- USB changes now wake x-switch immediately, with periodic checks as a fallback. After sleep, x-switch clears pending switches and waits for USB devices to settle.
-- A failed USB check pauses automatic switching until detection recovers. Manual commands still work.
-- An earlier read checks for success. Slow monitors get extra time to respond before another command.
-- Open Monitor status in the tray to see each monitor’s last input and verification result. The log includes timings and rotates while the app runs.
-
-Setup and updates
-
-- Find USB switch compares two snapshots so you can identify the hub without using the PC while switched away. Show detected devices now runs in the background.
-- Blank device IDs and monitor names are rejected. A temporary config lock no longer stops switching.
-- Release notes are available from the tray. Monitor configuration errors no longer override the automatic update preference.
+- Left-click the tray icon or use the Start menu to open the control window. Right-click still opens the full tray menu.
+- Select either computer to move the monitors. The landscape changes between sunset and moonlight, and a check mark confirms the switch.
+- See USB status and each display's last input together. Config, Devices and Log are one click away.
+- The first-run view guides you through finding the USB switch and configuring monitors.
+- Close the window or press Esc to keep switching in the background. Start at login stays quiet.
