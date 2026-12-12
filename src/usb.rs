@@ -76,37 +76,14 @@ fn disappeared<'a>(before: &'a [String], after: &[String]) -> Vec<&'a str> {
 }
 
 /// Run on a separate thread so the second sample needs no mouse or keyboard on this PC.
-pub fn compare_snapshots() -> io::Result<()> {
-    use crate::win;
-    use std::fmt::Write;
-    let prompt = "Start with the USB switch on this PC.\n\n\
-        Click OK, then switch to the other computer within 10 seconds. \
-        Leave it there for at least 15 seconds before switching back to see the results.";
-    if !win::dialog("Find USB switch", prompt, true) {
-        return Ok(());
-    }
+pub fn compare_snapshots() -> io::Result<Vec<String>> {
     let before = connected()?;
     std::thread::sleep(std::time::Duration::from_secs(12));
     let after = connected()?;
-    let ids = disappeared(&before, &after);
-    let mut report = String::from("USB devices that disappeared\r\n\r\n");
-    if ids.is_empty() {
-        report.push_str(
-            "No devices disappeared. Try again, starting with the switch on this PC.\r\n",
-        );
-    } else {
-        report.push_str("Choose one hub that consistently disappears. Other disconnected devices can also appear here.\r\n\
-            Replace the usb_devices line in config.toml with one matching line below.\r\n\r\n");
-        for id in ids {
-            let _ = write!(report, "usb_devices = ['{id}']\r\n");
-        }
-    }
-    let dir = win::data_dir();
-    std::fs::create_dir_all(&dir)?;
-    let path = dir.join("usb-comparison.txt");
-    std::fs::write(&path, report)?;
-    win::open(&path);
-    Ok(())
+    Ok(disappeared(&before, &after)
+        .into_iter()
+        .map(String::from)
+        .collect())
 }
 
 #[cfg(test)]

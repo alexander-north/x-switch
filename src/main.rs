@@ -23,7 +23,7 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::{mem, panic, ptr, thread};
 use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use window::Action;
+use window::{Action, Page};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, GetMessageW, PostQuitMessage, SetTimer, TranslateMessage, MSG,
 };
@@ -88,15 +88,14 @@ fn run_tray(
     let open_window = MenuItem::new("Open x-switch", window.is_some(), None);
     let status = MenuItem::new("Starting…", false, None);
     let monitors = Submenu::new("Monitor status", false);
-    let discover = MenuItem::new("Find USB switch…", true, None);
-    let mut comparing = None::<thread::JoinHandle<()>>;
-    let notes = MenuItem::new("Release notes", true, None);
+    let discover = MenuItem::new("Find USB switch…", window.is_some(), None);
+    let notes = MenuItem::new("Release notes", window.is_some(), None);
     let to_pc = MenuItem::new("Switch to this PC", true, None);
     let to_other = MenuItem::new("Switch to the other computer", true, None);
     let autostart = CheckMenuItem::new("Start at login", true, win::autostart_enabled(), None);
-    let open_config = MenuItem::new("Open config", true, None);
-    let open_log = MenuItem::new("Open log", true, None);
-    let detect = MenuItem::new("Show detected devices", true, None);
+    let open_config = MenuItem::new("Open config", window.is_some(), None);
+    let open_log = MenuItem::new("Open log", window.is_some(), None);
+    let detect = MenuItem::new("Show detected devices", window.is_some(), None);
     let update_item = MenuItem::new(update_text(&update::State::Idle), true, None);
     let quit = MenuItem::new("Quit", true, None);
     let menu = Menu::new();
@@ -119,7 +118,7 @@ fn run_tray(
         &quit,
     ])?;
     let tray = TrayIconBuilder::new()
-        .with_menu(Box::new(menu.clone()))
+        .with_menu(Box::new(menu))
         .with_menu_on_left_click(window.is_none())
         .with_tooltip("x-switch")
         .with_icon(icon(GREY))
@@ -164,18 +163,26 @@ fn run_tray(
             }
         }
         // Route both surfaces through the same handlers and worker channels.
-        let mut clicked = window.as_ref().and_then(|w| match w.action(&message)? {
-            Action::Pc => Some(to_pc.id().clone()),
-            Action::Other => Some(to_other.id().clone()),
-            Action::Config => Some(open_config.id().clone()),
-            Action::Devices => Some(detect.id().clone()),
-            Action::Find => Some(discover.id().clone()),
-            Action::Log => Some(open_log.id().clone()),
-            Action::More => {
-                w.menu(&menu);
-                None
+        let mut clicked = window.as_ref().and_then(|w| {
+            if message.message == windows_sys::Win32::UI::WindowsAndMessaging::WM_TIMER {
+                w.tick()
             }
-            Action::Next => None,
+            match w.handle(w.action(&message)?, commands)? {
+                Action::Pc => Some(to_pc.id().clone()),
+                Action::Other => Some(to_other.id().clone()),
+                Action::Login => {
+                    autostart.set_checked(!autostart.is_checked());
+                    Some(autostart.id().clone())
+                }
+                Action::Check if !matches!(shown_update, update::State::Available(_)) => {
+                    Some(update_item.id().clone())
+                }
+                Action::Install if matches!(shown_update, update::State::Available(_)) => {
+                    Some(update_item.id().clone())
+                }
+                Action::Quit => Some(quit.id().clone()),
+                _ => None,
+            }
         });
         while let Some(id) = clicked.take().or_else(|| {
             MenuEvent::receiver()
@@ -193,43 +200,28 @@ fn run_tray(
             } else if id == to_other.id() {
                 let _ = commands.send(Command::Switch(Side::Other));
             } else if id == autostart.id() {
-                if let Err(error) = win::set_autostart(autostart.is_checked()) {
+                let result = win::set_autostart(autostart.is_checked());
+                if let Err(error) = &result {
                     log!("Could not change start at login: {error}");
                 }
                 autostart.set_checked(win::autostart_enabled());
-            } else if id == open_config.id() {
-                worker::ensure_config();
-                win::open(&worker::config_path());
-            } else if id == open_log.id() {
-                win::open(&log::path());
-            } else if id == detect.id() {
-                let _ = commands.send(Command::Detect);
-            } else if id == discover.id() && comparing.is_none() {
-                discover.set_enabled(false);
-                comparing = Some(thread::spawn(|| {
-                    if let Err(error) = usb::compare_snapshots() {
-                        log!("USB comparison failed: {error}");
-                        win::dialog("Find USB switch", &error.to_string(), false);
-                    }
-                }));
-            } else if id == notes.id() {
-                let (version, body) = match &shown_update {
-                    update::State::Available(release) => {
-                        (release.version.clone(), release.notes.clone())
-                    }
-                    _ => (
-                        update::CURRENT.into(),
-                        include_str!("../docs/RELEASE_NOTES.md").into(),
-                    ),
-                };
-                thread::spawn(move || {
-                    let text = if body.trim().is_empty() {
-                        "No notes were published for this release."
-                    } else {
-                        &body
-                    };
-                    win::dialog(&format!("x-switch {version} release notes"), text, false);
-                });
+                if let Some(w) = &window {
+                    w.options(&shown_update, autostart.is_checked(), result.is_err())
+                }
+            } else if let Some((_, page)) = [
+                (open_config.id(), Page::Config),
+                (open_log.id(), Page::Log),
+                (detect.id(), Page::Devices),
+                (discover.id(), Page::Find),
+                (notes.id(), Page::Notes),
+            ]
+            .into_iter()
+            .find(|(item, _)| *item == id)
+            {
+                if let Some(w) = &window {
+                    w.handle(Action::Go(page), commands);
+                    w.show();
+                }
             } else if id == update_item.id() {
                 let available = matches!(shown_update, update::State::Available(_));
                 let _ = update_commands.send(if available {
@@ -243,10 +235,6 @@ fn run_tray(
             }
         }
 
-        if comparing.as_ref().is_some_and(|task| task.is_finished()) {
-            comparing = None;
-            discover.set_enabled(true);
-        }
         let update_now = updates.lock().unwrap_or_else(|e| e.into_inner()).clone();
         if update_now != shown_update {
             if update_now == update::State::Handover {
@@ -263,6 +251,9 @@ fn run_tray(
                 update_now,
                 update::State::Checking | update::State::Installing(_) | update::State::Handover
             ));
+            if let Some(w) = &window {
+                w.options(&update_now, autostart.is_checked(), false)
+            }
             shown_update = update_now;
         }
 
