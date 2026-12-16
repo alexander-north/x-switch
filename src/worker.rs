@@ -1,7 +1,7 @@
 //! The background thread: watches the USB switch and moves the monitors.
 
 use crate::config::Config;
-use crate::core::{Attempt, MonitorRetry, Outcome, Router, Side};
+use crate::core::{Attempt, MonitorControl, MonitorRetry, Outcome, Router, Side};
 use crate::ddc::Monitors;
 use crate::{events, log, usb, win};
 use std::fmt::Write as _;
@@ -390,27 +390,30 @@ pub struct MonitorStatus {
 }
 
 fn route(state: &mut Loaded, attempt: Attempt, power: u32) -> Vec<MonitorStatus> {
-    let monitors = Monitors::open()
+    let mut monitors = Monitors::open()
         .inspect_err(|error| log!("Could not list monitors: {error}"))
-        .ok();
+        .unwrap_or_default();
+    let scanned = Instant::now();
+    let targets = state.config.targets(attempt.side);
+    let jobs = targets
+        .iter()
+        .map(|&(device, target)| (monitors.take(device), target));
+    let readings = attempt.run(jobs, &mut state.retries, || events::power() == power);
+    if events::power() != power {
+        return Vec::new();
+    }
     let mut results = Vec::new();
-    for (index, ((wanted, (device, target)), retry)) in state
+    for (index, ((wanted, (_, target)), reading)) in state
         .config
         .monitors
         .iter()
-        .zip(state.config.targets(attempt.side))
-        .zip(&mut state.retries)
+        .zip(targets)
+        .zip(readings)
         .enumerate()
     {
-        if events::power() != power {
-            break;
-        }
-        let start = Instant::now();
-        let monitor = monitors.as_ref().and_then(|list| list.find(device));
-        let input = monitor.and_then(|m| m.input());
-        let read_ms = start.elapsed().as_millis();
+        let input = reading.as_ref().and_then(|r| r.input);
         let verified = input == Some(target);
-        let current = match (monitor, input) {
+        let current = match (&reading, input) {
             (_, Some(code)) => format!("{} (0x{code:02X})", input_name(code)),
             (None, _) => "not found".into(),
             _ => "no DDC/CI reply".into(),
@@ -425,22 +428,20 @@ fn route(state: &mut Loaded, attempt: Attempt, power: u32) -> Vec<MonitorStatus>
             text.push_str(" — verified");
         } else {
             let _ = write!(text, " — wanted {}", input_name(target));
-            if let Some(monitor) = monitor {
-                if retry.should_send(attempt, input, target) && events::power() == power {
-                    let accepted = monitor.set_input(target);
-                    retry.sent(accepted);
-                    text.push_str(if accepted {
-                        " (command accepted)"
-                    } else {
-                        " (command failed)"
-                    });
-                }
+            if let Some(accepted) = reading.as_ref().and_then(|r| r.accepted) {
+                text.push_str(if accepted {
+                    " (command accepted)"
+                } else {
+                    " (command failed)"
+                });
             }
         }
+        let (read_ms, pass_ms, finished) = reading.map_or((0, 0, scanned), |r| {
+            (r.read_time.as_millis(), r.pass_time.as_millis(), r.finished)
+        });
         log!(
-            "{text}, read {read_ms} ms, pass {} ms, elapsed {} ms",
-            start.elapsed().as_millis(),
-            state.started.elapsed().as_millis()
+            "{text}, read {read_ms} ms, pass {pass_ms} ms, elapsed {} ms",
+            (finished - state.started).as_millis()
         );
         results.push(MonitorStatus {
             text,
@@ -526,7 +527,9 @@ mod tests {
             write: false,
             first: false,
         };
+        let start = Instant::now();
         let details = route(&mut state, attempt, events::power());
+        println!("Read-only pass took {} ms", start.elapsed().as_millis());
         assert_eq!(details.len(), state.config.monitors.len());
         for detail in details {
             println!("{}", detail.text);

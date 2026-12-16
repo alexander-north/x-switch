@@ -5,7 +5,8 @@ x-switch is a small Windows app that moves your monitors between two computers w
 ## How it works
 
 - x-switch listens for USB changes and checks periodically as a fallback. If any configured device is present, the switch is on this PC.
-- When that changes, it sets each monitor's input with DDC/CI VCP code `0x60` (input select).
+- Automatic switching starts 200 ms after x-switch detects the USB switch on this PC or 500 ms after it disappears. The longer wait filters out brief USB dropouts. Manual switching starts immediately.
+- x-switch checks and changes monitor inputs in parallel using DDC/CI VCP code `0x60` (input select). Each monitor can change input as soon as its own check finishes.
 - An early read checks whether each monitor switched. A monitor that stops replying after accepting a command gets extra time before another write. The log records input codes and timings.
 - After wake, x-switch discards pending commands, waits three seconds, and starts watching again. A failed USB check blocks automatic switching until detection recovers. Manual switching remains available.
 
